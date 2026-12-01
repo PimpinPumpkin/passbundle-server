@@ -509,6 +509,59 @@ impl DbConn {
         tokio::task::block_in_place(move || f(conn))
     }
 
+    /// Keykeeper: whether the test's database is SQLite, not PostgreSQL.
+    #[cfg(test)]
+    pub async fn is_sqlite(&self) -> bool {
+        self.run(|conn| match conn {
+            #[cfg(postgresql)]
+            DbConnInner::Postgresql(_) => false,
+            #[cfg(sqlite)]
+            DbConnInner::Sqlite(_) => true,
+        })
+        .await
+    }
+
+    /// Keykeeper: every row of the test's database, whole, by table, for a
+    /// test to compare before and after something that changes nothing, or
+    /// only some of them.
+    #[cfg(test)]
+    pub async fn every_row(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        #[derive(diesel::QueryableByName)]
+        struct Text {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            text: String,
+        }
+        let texts = async |sql: String| {
+            self.run(move |conn| {
+                crate::on_its_database!(conn, diesel::sql_query(sql).load::<Text>(conn))
+                    .expect("the test's database read")
+                    .into_iter()
+                    .map(|row| row.text)
+                    .collect::<Vec<String>>()
+            })
+            .await
+        };
+        let sqlite = self.is_sqlite().await;
+        let tables = if sqlite {
+            "SELECT name AS text FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        } else {
+            "SELECT tablename::text AS text FROM pg_tables WHERE schemaname = 'public'"
+        };
+        let mut rows = std::collections::BTreeMap::new();
+        for table in texts(tables.to_owned()).await {
+            let of_table = if sqlite {
+                let columns =
+                    texts(format!("SELECT name AS text FROM pragma_table_info('{table}') ORDER BY cid")).await;
+                let columns: Vec<String> = columns.iter().map(|c| format!("'{c}=' || quote(\"{c}\")")).collect();
+                format!("SELECT {} AS text FROM \"{table}\" ORDER BY 1", columns.join(" || ', ' || "))
+            } else {
+                format!("SELECT to_jsonb(t)::text AS text FROM \"{table}\" t ORDER BY 1")
+            };
+            rows.insert(table, texts(of_table).await);
+        }
+        rows
+    }
+
     /// Keykeeper: commits the transaction `DbPool::another_request` began,
     /// after `for_how_long`, as that request finishes its save. Await the
     /// answer to know it's committed.

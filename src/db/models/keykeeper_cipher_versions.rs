@@ -38,6 +38,10 @@ pub const ALWAYS_KEPT_BYTES: i32 = 64 * 1024;
 /// which are stored apart. Real items are a few KB; a note is at most
 /// 10,000 characters.
 pub const MAX_ITEM_BYTES: usize = 512 * 1024;
+/// How far past MAX_ITEM_BYTES a key change may take an item: encrypting it
+/// again can make it a little larger, for instance when it gets a key of its
+/// own (DESIGN.md, "Key changes and imports: everything or nothing").
+pub const KEY_CHANGE_ALLOWANCE: usize = 8 * 1024;
 /// The most password history entries an item keeps (upstream's apps keep 5).
 pub const MAX_PASSWORD_HISTORY: usize = 100;
 
@@ -61,6 +65,20 @@ pub enum ItemSave {
     Edit,
     /// The same contents encrypted with the owner's new key: nothing changes.
     Rotation,
+}
+
+impl ItemSave {
+    /// The largest an item may be after this save, when it was `stored` bytes
+    /// before it. A key change may take it KEY_CHANGE_ALLOWANCE past
+    /// MAX_ITEM_BYTES and no further, however many there are: one an earlier
+    /// key change took past the limit can be changed again, up to the same
+    /// size, and one stored even larger has only the ordinary limit.
+    pub fn max_bytes(&self, stored: usize) -> usize {
+        match self {
+            Self::Rotation if stored <= MAX_ITEM_BYTES + KEY_CHANGE_ALLOWANCE => MAX_ITEM_BYTES + KEY_CHANGE_ALLOWANCE,
+            _ => MAX_ITEM_BYTES,
+        }
+    }
 }
 
 /// The history part of a save, worked out before the item changes.
@@ -195,68 +213,76 @@ impl CipherVersion {
         let by = by.clone();
         let id = cipher.uuid.clone();
         conn.run(move |conn| {
-            crate::db::write_locked(conn, lock_item(&id), |conn| {
-                let mut record_saver = true;
-                match history {
-                    History::Replaced(mut version) if !version.same_as(cipher) => {
-                        let saved_by = keykeeper_cipher_saves::table
-                            .filter(keykeeper_cipher_saves::cipher_uuid.eq(&cipher.uuid))
-                            .select(keykeeper_cipher_saves::saved_by)
-                            .first::<Option<UserId>>(conn)
-                            .optional()?;
-                        version.saved_by = saved_by.flatten();
-                        version.replaced_by = Some(by.clone());
-                        version.replaced_at = cipher.updated_at;
-                        if usize::try_from(version.size).unwrap_or(usize::MAX) <= MAX_ITEM_BYTES
-                            && !org_history_full(cipher, version.size, conn)?
-                        {
-                            diesel::insert_into(keykeeper_cipher_versions::table).values(&*version).execute(conn)?;
-                            trim(&cipher.uuid, conn)?;
-                        }
-                    }
-                    // The same encrypted fields again: its author doesn't change.
-                    History::Replaced(_) | History::Untouched => record_saver = false,
-                    History::Moved => {
-                        diesel::delete(
-                            keykeeper_cipher_versions::table
-                                .filter(keykeeper_cipher_versions::cipher_uuid.eq(&cipher.uuid)),
-                        )
-                        .execute(conn)?;
-                    }
-                    History::Saved => {}
-                }
-
-                // Upstream's save, which inserts the item or replaces it.
-                let updated = diesel::update(ciphers::table.filter(ciphers::uuid.eq(&cipher.uuid)))
-                    .set(&*cipher)
-                    .execute(conn)?;
-                if updated == 0 {
-                    diesel::insert_into(ciphers::table).values(&*cipher).execute(conn)?;
-                }
-
-                if record_saver {
-                    let save = CipherSave {
-                        cipher_uuid: cipher.uuid.clone(),
-                        saved_by: Some(by),
-                        saved_at: cipher.updated_at,
-                    };
-                    let updated = diesel::update(
-                        keykeeper_cipher_saves::table.filter(keykeeper_cipher_saves::cipher_uuid.eq(&save.cipher_uuid)),
-                    )
-                    .set((
-                        keykeeper_cipher_saves::saved_by.eq(&save.saved_by),
-                        keykeeper_cipher_saves::saved_at.eq(save.saved_at),
-                    ))
-                    .execute(conn)?;
-                    if updated == 0 {
-                        diesel::insert_into(keykeeper_cipher_saves::table).values(&save).execute(conn)?;
-                    }
-                }
-                Ok::<_, diesel::result::Error>(())
-            })
-            .map_res("Error saving cipher")
+            crate::db::write_locked(conn, lock_item(&id), |conn| Self::write_item(cipher, history, &by, conn))
+                .map_res("Error saving cipher")
         })
         .await
+    }
+
+    /// What `save_item` writes, in the caller's transaction, which holds the
+    /// item's lock (`save_item`'s own, or one that saves several items:
+    /// keykeeper_whole_saves).
+    pub fn write_item(
+        cipher: &Cipher,
+        history: History,
+        by: &UserId,
+        conn: &mut crate::db::DbConnInner,
+    ) -> QueryResult<()> {
+        let mut record_saver = true;
+        match history {
+            History::Replaced(mut version) if !version.same_as(cipher) => {
+                let saved_by = keykeeper_cipher_saves::table
+                    .filter(keykeeper_cipher_saves::cipher_uuid.eq(&cipher.uuid))
+                    .select(keykeeper_cipher_saves::saved_by)
+                    .first::<Option<UserId>>(conn)
+                    .optional()?;
+                version.saved_by = saved_by.flatten();
+                version.replaced_by = Some(by.clone());
+                version.replaced_at = cipher.updated_at;
+                if usize::try_from(version.size).unwrap_or(usize::MAX) <= MAX_ITEM_BYTES
+                    && !org_history_full(cipher, version.size, conn)?
+                {
+                    diesel::insert_into(keykeeper_cipher_versions::table).values(&*version).execute(conn)?;
+                    trim(&cipher.uuid, conn)?;
+                }
+            }
+            // The same encrypted fields again: its author doesn't change.
+            History::Replaced(_) | History::Untouched => record_saver = false,
+            History::Moved => {
+                diesel::delete(
+                    keykeeper_cipher_versions::table.filter(keykeeper_cipher_versions::cipher_uuid.eq(&cipher.uuid)),
+                )
+                .execute(conn)?;
+            }
+            History::Saved => {}
+        }
+
+        // Upstream's save, which inserts the item or replaces it.
+        let updated =
+            diesel::update(ciphers::table.filter(ciphers::uuid.eq(&cipher.uuid))).set(cipher).execute(conn)?;
+        if updated == 0 {
+            diesel::insert_into(ciphers::table).values(cipher).execute(conn)?;
+        }
+
+        if record_saver {
+            let save = CipherSave {
+                cipher_uuid: cipher.uuid.clone(),
+                saved_by: Some(by.clone()),
+                saved_at: cipher.updated_at,
+            };
+            let updated = diesel::update(
+                keykeeper_cipher_saves::table.filter(keykeeper_cipher_saves::cipher_uuid.eq(&save.cipher_uuid)),
+            )
+            .set((
+                keykeeper_cipher_saves::saved_by.eq(&save.saved_by),
+                keykeeper_cipher_saves::saved_at.eq(save.saved_at),
+            ))
+            .execute(conn)?;
+            if updated == 0 {
+                diesel::insert_into(keykeeper_cipher_saves::table).values(&save).execute(conn)?;
+            }
+        }
+        Ok(())
     }
 
     /// Who saved the item as it is now, when known.
@@ -334,31 +360,23 @@ impl CipherVersion {
         .await
     }
 
-    /// Forgets the past versions of someone's own items: their account's key
-    /// changed, so nothing could open them anymore. Organizations' items keep
-    /// theirs. It lists the items before it deletes, so the transaction holds
-    /// the lock for them from its start (`crate::db::write_locked`): a write
-    /// elsewhere at the same moment makes it wait its turn instead of failing.
-    pub async fn delete_all_by_owner(user: &UserId, conn: &DbConn) -> EmptyResult {
-        let user = user.clone();
-        conn.run(move |conn| {
-            crate::db::write_locked(conn, lock_own_items(&user), |conn| {
-                let owned: Vec<CipherId> = ciphers::table
-                    .filter(ciphers::user_uuid.eq(&user))
-                    .filter(ciphers::organization_uuid.is_null())
-                    .select(ciphers::uuid)
-                    .load(conn)?;
-                for chunk in owned.chunks(500) {
-                    diesel::delete(
-                        keykeeper_cipher_versions::table.filter(keykeeper_cipher_versions::cipher_uuid.eq_any(chunk)),
-                    )
-                    .execute(conn)?;
-                }
-                Ok::<_, diesel::result::Error>(())
-            })
-            .map_res("Error forgetting earlier versions of the account's items")
-        })
-        .await
+    /// Forgets the past versions of someone's own items, in the caller's
+    /// transaction, which holds the lock for them (`lock_own_items`): their
+    /// account's key changed, so nothing could open them anymore.
+    /// Organizations' items keep theirs.
+    pub fn forget_own(user: &UserId, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+        let owned: Vec<CipherId> = ciphers::table
+            .filter(ciphers::user_uuid.eq(user))
+            .filter(ciphers::organization_uuid.is_null())
+            .select(ciphers::uuid)
+            .load(conn)?;
+        for chunk in owned.chunks(500) {
+            diesel::delete(
+                keykeeper_cipher_versions::table.filter(keykeeper_cipher_versions::cipher_uuid.eq_any(chunk)),
+            )
+            .execute(conn)?;
+        }
+        Ok(())
     }
 }
 
@@ -384,26 +402,26 @@ fn lock_item(cipher: &CipherId) -> impl FnOnce(&mut crate::db::DbConnInner) -> R
     }
 }
 
-/// `delete_all_by_owner`'s lock on PostgreSQL: the person's own items' rows,
-/// locked for update, the rows their saves lock (`lock_item`), so a save of
-/// one of them comes before the listing or after the delete, never between.
-/// On SQLite the transaction holds the write lock already.
-fn lock_own_items(user: &UserId) -> impl FnOnce(&mut crate::db::DbConnInner) -> Result<(), diesel::result::Error> + '_ {
-    move |conn| {
-        #[cfg(not(postgresql))]
-        let _ = user;
-        match conn {
-            #[cfg(postgresql)]
-            crate::db::DbConnInner::Postgresql(conn) => ciphers::table
-                .filter(ciphers::user_uuid.eq(user))
-                .filter(ciphers::organization_uuid.is_null())
-                .select(ciphers::uuid)
-                .for_update()
-                .load::<CipherId>(conn)
-                .map(drop),
-            #[cfg(sqlite)]
-            crate::db::DbConnInner::Sqlite(_) => Ok(()),
-        }
+/// A key change's lock on its own items on PostgreSQL
+/// (keykeeper_whole_saves): their rows, locked for update in the order of
+/// their ids. They're the rows their saves lock (`lock_item`), so a save of
+/// one of them comes before the key change reads them or after it's saved,
+/// never between. On SQLite the transaction holds the write lock already.
+pub fn lock_own_items(user: &UserId, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+    #[cfg(not(postgresql))]
+    let _ = user;
+    match conn {
+        #[cfg(postgresql)]
+        crate::db::DbConnInner::Postgresql(conn) => ciphers::table
+            .filter(ciphers::user_uuid.eq(user))
+            .filter(ciphers::organization_uuid.is_null())
+            .select(ciphers::uuid)
+            .order(ciphers::uuid)
+            .for_update()
+            .load::<CipherId>(conn)
+            .map(drop),
+        #[cfg(sqlite)]
+        crate::db::DbConnInner::Sqlite(_) => Ok(()),
     }
 }
 
@@ -728,9 +746,18 @@ mod save_tests {
         }
 
         let released = pool.hold_write_lock(ANOTHER_WRITE).await;
-        let forgotten = CipherVersion::delete_all_by_owner(&ana.uuid, &conn).await;
+        // As a key change does, in its transaction (keykeeper_whole_saves).
+        let forgotten = conn
+            .run(|conn| {
+                crate::db::write_locked(
+                    conn,
+                    |conn| lock_own_items(&ana.uuid, conn),
+                    |conn| CipherVersion::forget_own(&ana.uuid, conn),
+                )
+            })
+            .await;
         released.await.unwrap();
-        assert_eq!(forgotten.map_err(|e| e.message().to_owned()), Ok(()), "it waits for the other write, and forgets");
+        assert_eq!(forgotten, Ok(()), "it waits for the other write, and forgets");
         assert_eq!(CipherVersion::find_by_cipher(&own, &conn).await.unwrap().len(), 0);
         assert_eq!(CipherVersion::find_by_cipher(&shared, &conn).await.unwrap().len(), 1);
     }

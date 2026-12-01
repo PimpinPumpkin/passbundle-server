@@ -7,7 +7,6 @@ use chrono::{NaiveDateTime, Utc};
 use diesel::prelude::*;
 
 use crate::{
-    api::EmptyResult,
     db::{DbConn, keykeeper_schema::keykeeper_user_settings},
     error::MapResult,
 };
@@ -81,16 +80,13 @@ impl UserSettings {
         .await
     }
 
-    /// Forgets someone's settings: their account's key changed, so no app of
-    /// theirs can read them anymore. The next app to save writes them anew.
-    pub async fn delete_by_user(user: &UserId, conn: &DbConn) -> EmptyResult {
-        let user = user.clone();
-        conn.run(move |conn| {
-            diesel::delete(keykeeper_user_settings::table.filter(keykeeper_user_settings::user_uuid.eq(user)))
-                .execute(conn)
-                .map_res("Error forgetting settings")
-        })
-        .await
+    /// Forgets someone's settings, in the caller's transaction, which saves
+    /// their account's new key (keykeeper_whole_saves): no app of theirs can
+    /// read them anymore. The next app to save writes them anew.
+    pub fn forget(user: &UserId, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+        diesel::delete(keykeeper_user_settings::table.filter(keykeeper_user_settings::user_uuid.eq(user)))
+            .execute(conn)
+            .map(drop)
     }
 }
 
