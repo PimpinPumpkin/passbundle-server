@@ -628,6 +628,15 @@ table! {
         day -> Text,
         seats -> Integer,
         org_name -> Text,
+        own_company -> Bool,
+    }
+}
+
+// An MSP's own company (DESIGN.md, "An MSP's own company").
+table! {
+    msp_own_company (msp_uuid) {
+        msp_uuid -> Text,
+        org_uuid -> Text,
     }
 }
 
@@ -762,6 +771,7 @@ table! {
         provider_invoice -> Nullable<Text>,
         created_at -> Timestamp,
         sent_at -> Nullable<Timestamp>,
+        own_free_seat_days -> BigInt,
     }
 }
 
@@ -800,6 +810,7 @@ table! {
 // statement, with the plans in a subquery (keykeeper_plan_clock.rs,
 // forget_gone).
 allow_tables_to_appear_in_same_query!(plans, plan_notices);
+allow_tables_to_appear_in_same_query!(msp_own_company, msp_clients);
 
 table! {
     push_endpoints (user_uuid, device_uuid) {

@@ -1584,6 +1584,8 @@ fn msp_code(action: &str) -> (i32, &'static str, &'static str) {
         "client_joined" => (9106, "An organization that already used PassBundle joined as a client", "medium"),
         // Like a client removing its MSP: the MSP's people lose it at once.
         "client_moved_away" => (9107, "A client moved to another MSP", "high"),
+        "own_company_marked" => (9108, "Marked a client as the MSP's own company", "medium"),
+        "own_company_cleared" => (9109, "Stopped marking a client as the MSP's own company", "medium"),
         "staff_invited" => (9110, "Invited someone to the MSP's staff", "medium"),
         "staff_added" => (9116, "Added someone to the MSP's staff", "medium"),
         "staff_invite_accepted" => (9111, "Joined the MSP's staff", "medium"),

@@ -173,6 +173,10 @@ pub struct PlanInvoice {
     pub provider_invoice: Option<String>,
     pub created_at: NaiveDateTime,
     pub sent_at: Option<NaiveDateTime>,
+    /// The MSP's own company's seat-days that this month left unbilled, the
+    /// invoice's second line, at zero (DESIGN.md, "An MSP's own company").
+    /// `seat_days`, `prorated`, and `amount_cents` don't include them.
+    pub own_free_seat_days: i64,
 }
 
 fn owner_filter(whose: &PlanOwner) -> Option<(Option<OrganizationId>, Option<MspId>)> {
@@ -220,6 +224,21 @@ impl PlanInvoice {
         format!("passbundle-invoice-{whose}-{}", self.month)
     }
 
+    /// The own company's free seats, prorated: hundredths of a seat, as
+    /// `prorated` is for the billed ones.
+    pub fn own_free_prorated(&self) -> i64 {
+        crate::api::core::keykeeper_msp_seats::hundredths(self.own_free_seat_days, i64::from(self.days_in_month))
+    }
+
+    /// The whole pool's prorated seats, billed and free, which picked the
+    /// price: hundredths of a seat.
+    pub fn pool_prorated(&self) -> i64 {
+        crate::api::core::keykeeper_msp_seats::hundredths(
+            self.seat_days + self.own_free_seat_days,
+            i64::from(self.days_in_month),
+        )
+    }
+
     /// The invoice as the Plan page lists it. Prorated seats are a number
     /// with two decimals, as the seat report has them; money is in cents.
     pub fn to_json(&self) -> Value {
@@ -232,6 +251,8 @@ impl PlanInvoice {
             "priceCents": self.price_cents,
             "amountCents": self.amount_cents,
             "currency": self.currency,
+            "ownFreeSeatDays": self.own_free_seat_days,
+            "ownFreeSeats": crate::api::core::keykeeper_msp_seats::hundredths_value(self.own_free_prorated()),
             "state": if self.sent() { "invoiced" } else { "pending" },
             "sentAt": self.sent_at.map(|at| format_date(&at)),
         })
