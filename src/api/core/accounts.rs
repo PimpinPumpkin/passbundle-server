@@ -20,10 +20,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Attachment, AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType,
-            DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation,
-            ItemSave, KeyId, MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationId, Send, SendId, User, UserId, UserKdfType,
+            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
+            EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, ItemSave, KeyId,
+            MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType, Organization,
+            OrganizationId, Send, SendId, User, UserId, UserKdfType,
         },
     },
     mail,
@@ -35,7 +35,7 @@ use super::{
     keykeeper_device_approval::{
         SignInMethod, approval_can_sign_in, valid_access_code, valid_approval_key, valid_public_key, with_location,
     },
-    keykeeper_whole_saves::KeyChange,
+    keykeeper_whole_saves::{KeyChange, own_attachments},
     sends::SendData,
 };
 
@@ -1040,7 +1040,7 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
     existing_memberships.retain(|m| m.reset_password_key.is_some());
     let mut existing_sends = Send::find_by_user(user_id, &conn).await;
     // Keykeeper: read again before saving, as all of these are.
-    let existing_attachments = Attachment::find_all_by_user_and_orgs(user_id, &Vec::new(), &conn).await;
+    let existing_attachments = own_attachments(user_id, &conn).await?;
 
     validate_keydata(
         &data,
@@ -1123,7 +1123,7 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
 
     // Update user data
     // Keykeeper: and everything above with it, or nothing. Nothing is sent to other devices until it's saved.
-    let mut change = KeyChange::of(headers.user, &existing_attachments);
+    let mut change = KeyChange::of(headers.user, existing_attachments);
     change.folders = existing_folders;
     change.emergency_access = existing_emergency_access;
     change.memberships = existing_memberships;

@@ -231,9 +231,10 @@ impl Import {
 /// An import's first lock on PostgreSQL: the importer's row, with the lock
 /// that the rows naming them take for their foreign key anyway (`FOR KEY
 /// SHARE`), before the organization's, which its new rows take the same way.
-/// Adding an event destination (`EventDestination::insert_capped`) locks the person and
-/// then the organization, so taking them the other way round could deadlock
-/// with it. On SQLite the transaction holds the write lock already.
+/// Adding an event destination (`EventDestination::insert_capped`) locks the
+/// person and then the organization, so taking them the other way round
+/// could deadlock with it. On SQLite the transaction holds the write lock
+/// already.
 fn lock_importer(by: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     #[cfg(not(postgresql))]
     let _ = by;
@@ -301,6 +302,24 @@ impl Account {
     }
 }
 
+/// The attachments of someone's own items, each with its item. A key change
+/// reads them with its checks and again under its lock, both times here, so
+/// the two can differ only when something changed.
+pub async fn own_attachments(user: &UserId, conn: &DbConn) -> ApiResult<HashSet<(AttachmentId, CipherId)>> {
+    let user = user.clone();
+    conn.run(move |conn| read_own_attachments(&user, conn)).await.map_res("Error reading the account's attachments")
+}
+
+fn read_own_attachments(user: &UserId, conn: &mut DbConnInner) -> QueryResult<HashSet<(AttachmentId, CipherId)>> {
+    Ok(attachments::table
+        .inner_join(ciphers::table)
+        .filter(ciphers::user_uuid.eq(user).and(ciphers::organization_uuid.is_null()))
+        .select((attachments::id, attachments::cipher_uuid))
+        .load::<(AttachmentId, CipherId)>(conn)?
+        .into_iter()
+        .collect())
+}
+
 /// Everything else a key change's checks rely on that could change before it
 /// holds its lock: which of each the account has, and its items' revision
 /// dates.
@@ -317,21 +336,14 @@ struct Holdings {
 impl Holdings {
     /// As they are in the database now: the same rows the checks read.
     fn read(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Self> {
-        let own_items = ciphers::user_uuid.eq(user).and(ciphers::organization_uuid.is_null());
         Ok(Self {
             items: ciphers::table
-                .filter(own_items)
+                .filter(ciphers::user_uuid.eq(user).and(ciphers::organization_uuid.is_null()))
                 .select((ciphers::uuid, ciphers::updated_at))
                 .load::<(CipherId, NaiveDateTime)>(conn)?
                 .into_iter()
                 .collect(),
-            attachments: attachments::table
-                .inner_join(ciphers::table)
-                .filter(own_items)
-                .select((attachments::id, attachments::cipher_uuid))
-                .load::<(AttachmentId, CipherId)>(conn)?
-                .into_iter()
-                .collect(),
+            attachments: read_own_attachments(user, conn)?,
             folders: folders::table
                 .filter(folders::user_uuid.eq(user))
                 .select(folders::uuid)
@@ -379,12 +391,13 @@ pub struct KeyChange {
 
 impl KeyChange {
     /// Of `user`, as the checks read it, with its own items' attachments as
-    /// they were then. The caller sets everything the key change saves.
-    pub fn of(user: User, attachments: &[Attachment]) -> Self {
+    /// they were then (`own_attachments`). The caller sets everything the key
+    /// change saves.
+    pub fn of(user: User, attachments: HashSet<(AttachmentId, CipherId)>) -> Self {
         Self {
             account: Account::of(&user),
             user,
-            attachments: attachments.iter().map(|a| (a.id.clone(), a.cipher_uuid.clone())).collect(),
+            attachments,
             folders: Vec::new(),
             emergency_access: Vec::new(),
             memberships: Vec::new(),
@@ -1013,6 +1026,11 @@ mod tests {
             assert_eq!(answer(saved), Err(POLICY.to_owned()));
         }
         assert_eq!(import_personal(&mia, personal_import(&mia), &pool).await, Err(POLICY.to_owned()));
+        // Nor one with only folders, which has no item to refuse.
+        let mut only_folders = personal_import(&mia);
+        only_folders["ciphers"] = json!([]);
+        only_folders["folderRelationships"] = json!([]);
+        assert_eq!(import_personal(&mia, only_folders, &pool).await, Err(POLICY.to_owned()));
         same(&saved, &conn.every_row().await, "refused saves");
     }
 
@@ -1261,11 +1279,11 @@ mod tests {
     /// Changes what's at a path in a request. Null takes it out of a list,
     /// and `-` at the end of a path adds to its end.
     fn put(data: &mut Value, at: &str, value: Value) {
-        let (parent, last) = at.rsplit_once('/').unwrap();
+        let (parent, key) = at.rsplit_once('/').unwrap();
         match data.pointer_mut(parent).unwrap() {
-            Value::Array(list) if last == "-" => list.push(value),
-            Value::Array(list) if value.is_null() => drop(list.remove(last.parse().unwrap())),
-            parent => parent[last] = value,
+            Value::Array(list) if key == "-" => list.push(value),
+            Value::Array(list) if value.is_null() => drop(list.remove(key.parse().unwrap())),
+            parent => parent[key] = value,
         }
     }
 
@@ -1467,6 +1485,25 @@ mod tests {
     }
 
     crate::on_each_database!(what_a_key_change_leaves, 3, a_key_change_undoes_nothing_else);
+
+    /// An old row can have both an owner and an organization. It's the
+    /// organization's item, so neither it nor its file is part of its owner's
+    /// key change, and they don't keep them from changing their key.
+    async fn an_item_with_an_owner_and_an_organization_is_left_alone(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mia = mia("both", &conn).await;
+        let mut shared = Cipher::find_by_uuid(&mia.shared.uuid, &conn).await.unwrap();
+        shared.user_uuid = Some(mia.user.uuid.clone());
+        shared.save(&conn).await.unwrap();
+        let file = async || Attachment::find_by_cipher(&shared.uuid, &conn).await.pop().unwrap().akey;
+        let key = file().await;
+        assert_eq!(change_key(&mia, mia.key_change("new"), &pool).await, Ok(()));
+        assert_eq!(file().await, key);
+        assert_eq!(Cipher::find_by_uuid(&shared.uuid, &conn).await.unwrap().name, "old:shared");
+        assert_eq!(CipherVersion::find_by_cipher(&shared.uuid, &conn).await.unwrap().len(), 1);
+    }
+
+    crate::on_each_database!(an_item_with_both_owners, 2, an_item_with_an_owner_and_an_organization_is_left_alone);
 
     /// Two key changes at once, both signed in and checked against the same
     /// key: one is saved, all of it, and the other is refused, none of it.
