@@ -747,6 +747,7 @@ mod tests {
     /// Mia, with everything an account's key protects, and other people's
     /// things beside it.
     struct Mia {
+        who: String,
         user: User,
         acme: Organization,
         /// Enrolled in acme's account recovery, and not in beta's.
@@ -828,6 +829,7 @@ mod tests {
         let others_send = send(&zoe, conn).await;
         let others_item = item(2, "others-item", &zoe, None, conn).await;
         Mia {
+            who: who.to_owned(),
             user,
             acme,
             in_acme,
@@ -877,8 +879,7 @@ mod tests {
                 data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
                 data
             };
-            let who = self.user.email.strip_prefix("mia-").unwrap().strip_suffix("@example.test").unwrap();
-            let (statement, photo) = (format!("{who}-statement"), format!("{who}-photo"));
+            let (statement, photo) = (format!("{}-statement", self.who), format!("{}-photo", self.who));
             json!({
                 "oldMasterKeyAuthenticationHash": "old-hash",
                 "accountUnlockData": {
@@ -1233,6 +1234,29 @@ mod tests {
     }
 
     crate::on_each_database!(a_refused_key_change, 2, a_refused_key_change_changes_nothing);
+
+    /// An account whose email address isn't valid can't be saved
+    /// (`User::save`), so its key change is refused too, before anything is
+    /// written.
+    async fn an_invalid_email_refuses_a_key_change(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut mia = mia("email", &conn).await;
+        mia.user.email = "not an email".to_owned();
+        let (id, email) = (mia.user.uuid.clone(), mia.user.email.clone());
+        conn.run(move |conn| {
+            diesel::update(users::table.filter(users::uuid.eq(id))).set(users::email.eq(email)).execute(conn)
+        })
+        .await
+        .unwrap();
+        let before = conn.every_row().await;
+        assert_eq!(
+            change_key(&mia, mia.key_change("new"), &pool).await,
+            Err("User email not an email is not a valid email address".to_owned())
+        );
+        same(&before, &conn.every_row().await, "an invalid email address");
+    }
+
+    crate::on_each_database!(an_invalid_email, 2, an_invalid_email_refuses_a_key_change);
 
     /// Changes what's at a path in a request. Null takes it out of a list,
     /// and `-` at the end of a path adds to its end.
@@ -1649,7 +1673,7 @@ mod tests {
     /// (archived), and one in none. The first names a file of another item
     /// of hers, as a copied item can, which changes nothing.
     fn personal_import(mia: &Mia) -> Value {
-        let who = mia.user.email.strip_prefix("mia-").unwrap().strip_suffix("@example.test").unwrap();
+        let who = &mia.who;
         let item = |name: &str, more: Value| {
             let mut data = json!({
                 "type": 2, "encryptedFor": mia.user.uuid, "name": format!("imported:{name}"),

@@ -578,6 +578,18 @@ mod tests {
         assert_eq!(encrypted_size(&item), base + notes.len());
     }
 
+    #[test]
+    fn only_a_key_change_takes_an_item_past_the_limit_and_only_so_far() {
+        let most = MAX_ITEM_BYTES + KEY_CHANGE_ALLOWANCE;
+        for stored in [0, MAX_ITEM_BYTES, MAX_ITEM_BYTES + 1, most] {
+            assert_eq!(ItemSave::Rotation.max_bytes(stored), most, "stored at {stored}");
+            assert_eq!(ItemSave::New.max_bytes(stored), MAX_ITEM_BYTES);
+            assert_eq!(ItemSave::Edit.max_bytes(stored), MAX_ITEM_BYTES);
+        }
+        // One stored even larger, which no save here makes.
+        assert_eq!(ItemSave::Rotation.max_bytes(most + 1), MAX_ITEM_BYTES);
+    }
+
     fn at(day: u32, minute: i64) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 10, day).unwrap().and_hms_opt(9, 0, 0).unwrap() + TimeDelta::minutes(minute)
     }
