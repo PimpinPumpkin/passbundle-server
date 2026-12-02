@@ -1441,7 +1441,7 @@ mod checks {
         /// later, as a request still saving does.
         #[rocket::async_test]
         #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-        async fn the_write_first() {
+        async fn the_write_first_on_postgresql() {
             let pool = DbPool::for_test_postgresql_pool_of(4);
             let conn = pool.get().await.unwrap();
             for (n, (what, write)) in writes().into_iter().enumerate() {
@@ -1469,7 +1469,7 @@ mod checks {
         /// request holding her device's row, while it holds her account's.
         #[rocket::async_test]
         #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-        async fn the_key_change_first() {
+        async fn the_key_change_first_on_postgresql() {
             let pool = DbPool::for_test_postgresql_pool_of(5);
             let conn = pool.get().await.unwrap();
             for (n, (what, write)) in writes().into_iter().enumerate() {
@@ -1529,7 +1529,7 @@ mod checks {
     #[cfg(postgresql)]
     #[rocket::async_test]
     #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-    async fn a_new_item_while_a_key_change_commits() {
+    async fn a_new_item_while_a_key_change_commits_on_postgresql() {
         use super::reproductions::ANOTHER_SAVE;
         use crate::db::{DbConnInner, models::DeviceId, schema::devices};
 
