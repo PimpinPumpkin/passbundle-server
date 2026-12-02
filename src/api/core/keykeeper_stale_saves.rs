@@ -812,8 +812,8 @@ mod checks {
             keykeeper_whole_saves::CHANGED_MEANWHILE,
         },
         reproductions::{
-            ACCOUNT_CHANGED, SESSION_ENDED, WRITES, answer, differing, ended, json, key_change, kit, nt, refused,
-            signed_in,
+            ACCOUNT_CHANGED, SESSION_ENDED, WRITES, answer, changed, differing, ended, json, key_change, kit, nt,
+            refused, signed_in, write,
         },
     };
     use crate::{
@@ -1190,6 +1190,30 @@ mod checks {
 
     crate::on_each_database!(own_saves, 2, a_key_changes_only_with_its_own_save);
 
+    /// An item saved (a new one, and an edit) by a session whose sign-in
+    /// check passed before her sessions ended: `save_items` checks the
+    /// session under its first lock, so each is refused as an ended
+    /// session's (401) and every row stays as it was. The same save from a
+    /// session signed in after that is saved.
+    async fn an_item_from_a_session_that_ended_is_refused(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        for (n, what) in ["a new item", "an item edited"].into_iter().enumerate() {
+            let kit = kit(&format!("item-ended{n}"), &conn).await;
+            let session = signed_in(&kit.mia, &conn).await;
+            // Another of her devices ends every session, after this one's
+            // sign-in check.
+            let mut mia = User::find_by_uuid(&kit.mia.uuid, &conn).await.unwrap();
+            mia.end_sessions_now(&conn).await.unwrap();
+            let rows = conn.every_row().await;
+            assert_eq!(write(what, &kit, session, &pool).await, ended(), "{what}");
+            assert_eq!(changed(&rows, &conn.every_row().await), Vec::<String>::new(), "{what}");
+            let fresh = signed_in(&mia, &conn).await;
+            assert_eq!(write(what, &kit, fresh, &pool).await, Ok(()), "{what}, from a session signed in after");
+        }
+    }
+
+    crate::on_each_database!(an_item_from_a_session_that_ended, 2, an_item_from_a_session_that_ended_is_refused);
+
     // ---- A save next to a key change, in either order
 
     /// Each write under her key from a session, through its endpoint, at the
@@ -1279,7 +1303,7 @@ mod checks {
     mod in_either_order {
         use super::{
             super::{
-                super::keykeeper_whole_saves::Import,
+                super::keykeeper_whole_saves::{ArchiveChange, Import, PreparedItem, save_items},
                 reproductions::{ANOTHER_SAVE, Kit},
             },
             *,
@@ -1297,19 +1321,20 @@ mod checks {
             vec![
                 ("an item", |kit, signed_in, conn| {
                     Box::pin(async move {
-                        let mut item = Cipher::find_by_uuid(&kit.item.uuid, conn).await.unwrap();
-                        item.name = "stale:item".to_owned();
-                        let history = crate::db::models::History::Saved;
-                        answer(
-                            crate::db::models::CipherVersion::save_item_signed_in(
-                                &mut item,
-                                history,
-                                &kit.mia.uuid,
-                                Some(signed_in),
-                                conn,
-                            )
-                            .await,
-                        )
+                        let mut cipher = Cipher::find_by_uuid(&kit.item.uuid, conn).await.unwrap();
+                        cipher.name = "stale:item".to_owned();
+                        let now = Utc::now().naive_utc();
+                        cipher.updated_at = now;
+                        let item = PreparedItem {
+                            cipher,
+                            history: crate::db::models::History::Saved,
+                            attachments: Vec::new(),
+                            folder: None,
+                            favorite: None,
+                            archived: ArchiveChange::Keep,
+                            collections: Vec::new(),
+                        };
+                        answer(save_items(vec![item], &kit.mia.uuid, Some(signed_in), Vec::new(), now, conn).await)
                     })
                 }),
                 ("a folder", |kit, signed_in, conn| {

@@ -29,7 +29,8 @@ use super::{
     keykeeper_folder_permissions::{self, Grid},
 };
 
-#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
+// Keykeeper: Clone, for a save that keeps the item as it was until it's saved.
+#[derive(Clone, Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = ciphers)]
 #[diesel(treat_none_as_null = true)]
 #[diesel(primary_key(uuid))]

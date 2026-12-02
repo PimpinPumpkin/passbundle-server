@@ -3,7 +3,10 @@
 // upstream saved it a part at a time, the new key last: refused partway, it
 // left folders, Sends, and items that nothing could open, and recovery keys
 // and legacy contacts' keys that no longer opened the account. An import
-// refused partway left what came before the refused item.
+// refused partway left what came before the refused item. Every other save of
+// an item is saved whole too (`save_items`): upstream saved its files' keys
+// before it checked the rest, so a refused move into an organization left
+// files that nothing could open.
 //
 // Everything that can refuse either one is checked first, by the endpoints
 // (accounts.rs, ciphers.rs, organizations.rs) and the functions every save of
@@ -39,6 +42,11 @@ use crate::{
 /// A key change found something else than it checked once it held its lock.
 pub const CHANGED_MEANWHILE: &str =
     "Something in your account changed while its key was being changed, so nothing was saved. Sync and try again.";
+
+/// A save of items found something else than it checked once it held its
+/// lock: a file it names was deleted meanwhile.
+pub const ITEM_CHANGED_MEANWHILE: &str =
+    "An item changed while it was being saved, so nothing was saved. Sync and try again.";
 
 /// An item ready to be saved in one transaction with others, checked and
 /// changed as its save would (`prepare_cipher_from_data`), and what its save
@@ -128,10 +136,16 @@ impl PreparedItem {
                 )
                 .execute(conn)?;
             }
+            // One that's there already stays, as upstream's `FolderCipher::save`.
             if let Some(new) = &self.folder {
-                diesel::insert_into(folders_ciphers::table)
-                    .values((folders_ciphers::cipher_uuid.eq(&id), folders_ciphers::folder_uuid.eq(new)))
-                    .execute(conn)?;
+                crate::on_its_database!(
+                    conn,
+                    diesel::insert_into(folders_ciphers::table)
+                        .values((folders_ciphers::cipher_uuid.eq(&id), folders_ciphers::folder_uuid.eq(new)))
+                        .on_conflict((folders_ciphers::cipher_uuid, folders_ciphers::folder_uuid))
+                        .do_nothing()
+                        .execute(conn)
+                )?;
             }
         }
 
@@ -176,14 +190,113 @@ impl PreparedItem {
         }
 
         // Its shared folders (`CollectionCipher::save`). An import can name
-        // the same one twice for an item.
+        // the same one twice for an item, and a move one it's in already,
+        // which stays.
         let mut linked = HashSet::new();
         for collection in self.collections.iter().filter(|c| linked.insert(*c)) {
-            diesel::insert_into(ciphers_collections::table)
-                .values((ciphers_collections::cipher_uuid.eq(&id), ciphers_collections::collection_uuid.eq(collection)))
-                .execute(conn)?;
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(ciphers_collections::table)
+                    .values((
+                        ciphers_collections::cipher_uuid.eq(&id),
+                        ciphers_collections::collection_uuid.eq(collection),
+                    ))
+                    .on_conflict((ciphers_collections::cipher_uuid, ciphers_collections::collection_uuid))
+                    .do_nothing()
+                    .execute(conn)
+            )?;
         }
         Ok(())
+    }
+}
+
+/// Saves items whose every check has passed (`prepare_item`, ciphers.rs),
+/// each with its files' names and keys, its history, who saved it, its
+/// folder, favorite, and archived date, and its links to shared folders, in
+/// one transaction, or nothing: one item (an edit, a new item, or a move into
+/// an organization), or every item of a bulk move. `into` is each
+/// organization they go into, for a new organization item or a move.
+/// `signed_in` is the saver's session when an item ends up personal, under
+/// their key: nothing is saved if it has ended since it signed in (401,
+/// keykeeper_stale_saves). The caller moves revision dates and sends events
+/// and notifications once it's saved. See DESIGN.md, "Saving an item:
+/// everything or nothing".
+pub async fn save_items(
+    items: Vec<PreparedItem>,
+    by: &UserId,
+    signed_in: Option<&SignedIn>,
+    into: Vec<OrganizationId>,
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> EmptyResult {
+    let by = by.clone();
+    let signed_in = signed_in.cloned();
+    let ids: Vec<CipherId> = items.iter().map(|item| item.cipher.uuid.clone()).collect();
+    let saved = conn
+        .run(move |conn| {
+            write_locked(
+                conn,
+                |conn| lock_saves(&by, signed_in.as_ref(), into, ids, conn),
+                |conn| {
+                    for item in items {
+                        item.write(&by, now, conn)?;
+                    }
+                    Ok(())
+                },
+            )
+        })
+        .await;
+    if matches!(saved, Err(NotFound)) {
+        err!(ITEM_CHANGED_MEANWHILE)
+    }
+    crate::db::models::answer(saved, "Error saving cipher")
+}
+
+/// The locks of `save_items` on PostgreSQL, in the order a key change and an
+/// import take theirs: the saver's row first (`lock_importer`, which checks
+/// their session for an item under their key, on SQLite too); then each
+/// organization the items go into, with the lock its rows' foreign keys take
+/// anyway (`FOR KEY SHARE`), so before the items rather than when one is
+/// written; then the items' own rows, locked for update in the order of their
+/// ids, as a key change locks them. A new item has no row yet. On SQLite the
+/// transaction holds the write lock already.
+fn lock_saves(
+    by: &UserId,
+    signed_in: Option<&SignedIn>,
+    mut into: Vec<OrganizationId>,
+    mut items: Vec<CipherId>,
+    conn: &mut DbConnInner,
+) -> QueryResult<()> {
+    lock_importer(by, signed_in, conn)?;
+    #[cfg(not(postgresql))]
+    let _ = (&mut into, &mut items);
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => {
+            use crate::db::schema::organizations;
+            into.sort_by_key(ToString::to_string);
+            into.dedup();
+            items.sort_by_key(ToString::to_string);
+            items.dedup();
+            for org in &into {
+                organizations::table
+                    .filter(organizations::uuid.eq(org))
+                    .select(organizations::uuid)
+                    .for_key_share()
+                    .first::<OrganizationId>(pg)?;
+            }
+            for chunk in items.chunks(500) {
+                ciphers::table
+                    .filter(ciphers::uuid.eq_any(chunk))
+                    .select(ciphers::uuid)
+                    .order(ciphers::uuid)
+                    .for_update()
+                    .load::<CipherId>(pg)?;
+            }
+            Ok(())
+        }
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => Ok(()),
     }
 }
 
@@ -232,14 +345,15 @@ impl Import {
     }
 }
 
-/// An import's first lock on PostgreSQL: the importer's row, with the lock
-/// that the rows naming them take for their foreign key anyway (`FOR KEY
-/// SHARE`), before the organization's, which its new rows take the same way.
-/// Adding an event destination (`EventDestination::insert_capped`) locks the
-/// person and then the organization, so taking them the other way round
-/// could deadlock with it. On SQLite the transaction holds the write lock
-/// already. A personal import, under the importer's key, takes the stronger
-/// `FOR SHARE` instead, and checks their session (`check_signed_in`).
+/// An import's first lock on PostgreSQL, and every other save of items'
+/// (`lock_saves`): the importer's or saver's row, with the lock that the rows
+/// naming them take for their foreign key anyway (`FOR KEY SHARE`), before
+/// the organization's, which its new rows take the same way. Adding an event
+/// destination (`EventDestination::insert_capped`) locks the person and then
+/// the organization, so taking them the other way round could deadlock with
+/// it. On SQLite the transaction holds the write lock already. A save under
+/// the saver's own key (a personal import or item) takes the stronger `FOR
+/// SHARE` instead, and checks their session (`check_signed_in`).
 fn lock_importer(by: &UserId, signed_in: Option<&SignedIn>, conn: &mut DbConnInner) -> QueryResult<()> {
     if let Some(signed_in) = signed_in {
         return check_signed_in(signed_in, conn);
@@ -650,6 +764,10 @@ mod tests {
     /// How long another request takes to commit: far longer than anything
     /// here takes to reach its lock, and far less than SQLite's busy timeout.
     const ANOTHER_SAVE: Duration = Duration::from_millis(300);
+
+    // Ordinary saves of items: an edit, a new item, and moves into an
+    // organization, one or several (`save_items`), in tests/item_saves.rs.
+    mod item_saves;
 
     type Rows = std::collections::BTreeMap<String, Vec<String>>;
 
