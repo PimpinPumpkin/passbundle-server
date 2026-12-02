@@ -10,6 +10,7 @@ mod favorite;
 mod folder;
 mod group;
 // Keykeeper
+mod keykeeper_attachment_uploads;
 mod keykeeper_billing;
 mod keykeeper_browser_autofill;
 mod keykeeper_cipher_versions;
@@ -111,6 +112,9 @@ pub use self::keykeeper_msp_own_company::MspOwnCompany;
 pub use self::keykeeper_msp_seats::ClientSeats;
 pub use self::keykeeper_new_device::{KnownDeviceToken, NewDeviceCheck};
 pub use self::keykeeper_offboarding::RemovedMember;
+// Keykeeper: an item's files, never lost or left half made
+// (`src/db/models/keykeeper_attachment_uploads.rs`).
+pub use self::keykeeper_attachment_uploads::{UPLOAD_TIME, UnfinishedUpload};
 pub use self::keykeeper_orgs::OrgSetup;
 pub use self::keykeeper_password_change::OrgPasswordChange;
 pub use self::keykeeper_plans::{

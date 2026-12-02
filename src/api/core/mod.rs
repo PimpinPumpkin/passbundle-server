@@ -6,6 +6,7 @@ mod emergency_access;
 mod events;
 mod folders;
 // Keykeeper
+mod keykeeper_attachment_uploads;
 mod keykeeper_billing;
 pub mod keykeeper_browser_autofill;
 mod keykeeper_cipher_history;
@@ -56,6 +57,8 @@ pub use emergency_access::{emergency_notification_reminder_job, emergency_reques
 pub use events::{event_cleanup_job, log_event, log_user_event, log_user_event_detail};
 // Keykeeper: an event destination sends only while its maker has access.
 pub use keykeeper_offboarding::destination_may_send;
+// Keykeeper: the daily look for attachments whose file never came.
+pub use keykeeper_attachment_uploads::unfinished_uploads_job;
 // Keykeeper: the daily reading of MSP clients' seats.
 pub use keykeeper_msp_seats::record_client_seats_job;
 // Keykeeper: the plans' clock: trials, sync notices, and reminders.

@@ -599,6 +599,8 @@ make_config! {
         /// Purge incomplete SSO auth. |> Cron schedule of the job that cleans leftover auth in db due to incomplete SSO login.
         /// Defaults to daily. Set blank to disable this job.
         purge_incomplete_sso_auth: String, false,  def,   "0 20 0 * * *".to_owned();
+        /// Unfinished uploads schedule |> PassBundle: cron schedule of the job that deletes the record of each attachment whose upload began more than a day ago and whose file never came, after it checks that storage doesn't have it. Defaults to daily (00:45). Set blank to disable this job.
+        unfinished_uploads_schedule: String, false, def, "0 45 0 * * *".to_owned();
         /// MSP clients' seats schedule |> PassBundle: cron schedule of the job that records how many seats each MSP client has, once a day, for the MSP console's Seats section. The reading counts for the UTC day it's taken on, so the default takes it near the day's end (23:55 UTC). Set blank to disable this job.
         msp_seats_schedule:     String, false,  def,    "0 55 23 * * *".to_owned();
         /// Plans' clock schedule |> PassBundle: cron schedule of the job that gives a trial to organizations and MSPs with no plan, tells people to sync when a plan's state changes by the clock, and sends owners the reminders: a trial ending in 7 days and in 1 day, and a renewing plan whose grace ends in 3 days or has ended. Each goes once. Only where plans are enforced. Set blank to disable this job.
@@ -1590,6 +1592,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         err!("`UNAUTHENTICATED_RATELIMIT_MAX_BURST` must be at least 1");
     }
 
+    // Keykeeper: the daily look for attachments whose file never came.
+    if !cfg.unfinished_uploads_schedule.is_empty() && cfg.unfinished_uploads_schedule.parse::<Schedule>().is_err() {
+        err!("`UNFINISHED_UPLOADS_SCHEDULE` is not a valid cron expression")
+    }
     // Keykeeper: the daily reading of MSP clients' seats.
     if !cfg.msp_seats_schedule.is_empty() && cfg.msp_seats_schedule.parse::<Schedule>().is_err() {
         err!("`MSP_SEATS_SCHEDULE` is not a valid cron expression")

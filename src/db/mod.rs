@@ -562,6 +562,40 @@ impl DbConn {
         rows
     }
 
+    /// Keykeeper: undoes the test database's migrations from `version` on
+    /// (such as "2026-12-02-000000"), and runs them again, as a server
+    /// upgraded from before them runs them: for a test of what a migration
+    /// does with the rows already there.
+    #[cfg(test)]
+    pub async fn migrate_again_from(&self, version: &str) {
+        use diesel_migrations::MigrationHarness;
+        fn again<C: MigrationHarness<B>, B: diesel::backend::Backend>(
+            conn: &mut C,
+            migrations: impl Fn() -> diesel_migrations::EmbeddedMigrations,
+            from: &str,
+        ) {
+            loop {
+                let applied = conn.applied_migrations().expect("the applied migrations");
+                let Some(last) = applied.iter().map(|v| v.to_string().replace('-', "")).max() else {
+                    break;
+                };
+                if last.as_str() < from {
+                    break;
+                }
+                conn.revert_last_migration(migrations()).expect("the migration undone");
+            }
+            conn.run_pending_migrations(migrations()).expect("the migrations run again");
+        }
+        let from = version.replace('-', "");
+        self.run(move |conn| match conn {
+            #[cfg(postgresql)]
+            DbConnInner::Postgresql(pg) => again(pg, || postgresql_migrations::MIGRATIONS, &from),
+            #[cfg(sqlite)]
+            DbConnInner::Sqlite(sqlite) => again(sqlite, || sqlite_migrations::MIGRATIONS, &from),
+        })
+        .await;
+    }
+
     /// Keykeeper: commits the transaction `DbPool::another_request` began,
     /// after `for_how_long`, as that request finishes its save. Await the
     /// answer to know it's committed.

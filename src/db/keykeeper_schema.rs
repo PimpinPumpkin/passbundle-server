@@ -822,3 +822,15 @@ table! {
         created_at -> Timestamp,
     }
 }
+
+// Files whose upload hasn't finished, and ones whose refused upload the
+// server cancelled (keykeeper_attachment_uploads).
+table! {
+    attachment_uploads (attachment_id) {
+        attachment_id -> Text,
+        cipher_uuid -> Text,
+        user_uuid -> Text,
+        created_at -> Timestamp,
+        cancelled_at -> Nullable<Timestamp>,
+    }
+}
