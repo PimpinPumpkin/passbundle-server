@@ -769,6 +769,10 @@ mod tests {
     // organization, one or several (`save_items`), in tests/item_saves.rs.
     mod item_saves;
 
+    // An item's files, never lost or left half made, and links to another
+    // organization's shared folders, in tests/attachment_uploads.rs.
+    mod attachment_uploads;
+
     type Rows = std::collections::BTreeMap<String, Vec<String>>;
 
     /// The rows of each table that aren't the same in both.

@@ -805,6 +805,14 @@ fn schedule_jobs(pool: db::DbPool) {
                 }));
             }
 
+            // Keykeeper: delete the records of attachments whose file never came
+            // (default daily at 00h45).
+            if !CONFIG.unfinished_uploads_schedule().is_empty() {
+                sched.add(Job::new(CONFIG.unfinished_uploads_schedule().parse().unwrap(), || {
+                    runtime.spawn(api::unfinished_uploads_job(pool.clone()));
+                }));
+            }
+
             // Keykeeper: record each MSP client's seats (default daily at 23h55 UTC).
             if !CONFIG.msp_seats_schedule().is_empty() {
                 sched.add(Job::new(CONFIG.msp_seats_schedule().parse().unwrap(), || {
