@@ -71,8 +71,9 @@ impl RemovedMember {
     /// organization, unless it already has a record of them: a removal or
     /// revocation the organization made itself is never replaced by one that
     /// came with the MSP. It looks before it writes, so the transaction holds
-    /// the organization's lock from its start (`crate::db::write_locked`): a
-    /// write elsewhere at the same moment makes it wait its turn instead of
+    /// the person's and the organization's locks from its start
+    /// (`crate::db::write_locked`, `lock_person_then_organization`): a write
+    /// elsewhere at the same moment makes it wait its turn instead of
     /// failing.
     pub async fn record_with_msp(
         org_uuid: &OrganizationId,
@@ -89,7 +90,7 @@ impl RemovedMember {
             with_msp: true,
         };
         conn.run(move |conn| {
-            crate::db::write_locked(conn, lock_organization(&row.org_uuid), |conn| {
+            crate::db::write_locked(conn, lock_person_then_organization(&row.user_uuid, &row.org_uuid), |conn| {
                 let known = removed_members::table
                     .filter(removed_members::org_uuid.eq(&row.org_uuid))
                     .filter(removed_members::user_uuid.eq(&row.user_uuid))
@@ -173,20 +174,34 @@ impl RemovedMember {
     }
 }
 
-/// `record_with_msp`'s lock on PostgreSQL: the organization's row, locked for
-/// update, as a move to another MSP locks it (`begin_write`), so two writers
-/// of its records go one at a time. On SQLite the transaction holds the write
-/// lock already.
-fn lock_organization(
-    org: &OrganizationId,
-) -> impl FnOnce(&mut crate::db::DbConnInner) -> Result<(), diesel::result::Error> + '_ {
+/// `record_with_msp`'s locks on PostgreSQL, in the order every transaction
+/// that locks a person and an organization takes them: the person's row,
+/// with the lock the record's foreign key takes anyway (`FOR KEY SHARE`),
+/// then the organization's, locked for update, as a move to another MSP
+/// locks it (`begin_write`), so two writers of its records go one at a time.
+/// Adding an event destination (`EventDestination::insert_capped`) locks the
+/// person and then the organization, and a save of an item and an import do
+/// too: until December 2026 this took the organization first and the person
+/// when it wrote the record, the other order, which could deadlock with an
+/// event destination added at that moment by someone removed with their MSP.
+/// On SQLite the transaction holds the write lock already.
+fn lock_person_then_organization<'a>(
+    person: &'a UserId,
+    org: &'a OrganizationId,
+) -> impl FnOnce(&mut crate::db::DbConnInner) -> Result<(), diesel::result::Error> + 'a {
     move |conn| {
         #[cfg(not(postgresql))]
-        let _ = org;
+        let _ = (person, org);
         match conn {
             #[cfg(postgresql)]
             crate::db::DbConnInner::Postgresql(conn) => {
-                use crate::db::schema::organizations;
+                use crate::db::schema::{organizations, users};
+                users::table
+                    .filter(users::uuid.eq(person))
+                    .select(users::uuid)
+                    .for_key_share()
+                    .first::<UserId>(conn)
+                    .optional()?;
                 organizations::table
                     .filter(organizations::uuid.eq(org))
                     .select(organizations::uuid)
@@ -253,5 +268,129 @@ mod tests {
         RemovedMember::record_with_msp(&org, &tech, &msp, &conn).await.unwrap();
         commit_write(&conn).await.unwrap();
         assert!(RemovedMember::try_find(&org, &tech, &conn).await.unwrap().is_some_and(|r| r.with_msp));
+    }
+}
+
+/// The locks of a removal with an MSP (`record_with_msp`) and of adding an
+/// event destination (`EventDestination::insert_capped`) on PostgreSQL, for
+/// someone being removed with their MSP who adds one at that moment: both
+/// take the person's row before the organization's, so neither holds one
+/// while it waits for the other. Each test has a third transaction hold the
+/// row the one started first takes first, starts the other, and lets go:
+/// both are saved. Before December 2026 the removal took the organization
+/// first, and PostgreSQL ended one of the two as a deadlock in either order.
+#[cfg(all(test, postgresql))]
+mod lock_order {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::db::{
+        DbConnInner, DbPool,
+        models::{DestinationAdded, EventDestination, EventKind, MAX_DESTINATIONS, Msp, Organization, User},
+        schema::{organizations, users},
+    };
+
+    /// Far longer than either takes to reach the lock it waits for.
+    const TO_REACH_ITS_LOCK: Duration = Duration::from_millis(300);
+
+    #[derive(Clone, Copy)]
+    enum First {
+        Removal,
+        Destination,
+    }
+
+    async fn removal_and_destination(first: First) {
+        let pool = DbPool::for_test_postgresql_pool_of(4);
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut tech = User::new("tech@example.test", None);
+        tech.save(&conn).await.unwrap();
+        let msp = Msp::new("Acme Dental IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+
+        // The row the one started first takes first, held by a third.
+        let held = pool.another_request().await;
+        let (org_id, person) = (org.uuid.clone(), tech.uuid.clone());
+        held.run(move |conn| match conn {
+            DbConnInner::Postgresql(pg) => match first {
+                First::Removal => organizations::table
+                    .filter(organizations::uuid.eq(org_id))
+                    .select(organizations::uuid)
+                    .for_update()
+                    .first::<OrganizationId>(pg)
+                    .map(drop),
+                First::Destination => users::table
+                    .filter(users::uuid.eq(person))
+                    .select(users::uuid)
+                    .for_update()
+                    .first::<UserId>(pg)
+                    .map(drop),
+            },
+            #[cfg(sqlite)]
+            DbConnInner::Sqlite(_) => unreachable!(),
+        })
+        .await
+        .unwrap();
+
+        let removal = {
+            let (conn, org, tech, msp) =
+                (pool.get().await.unwrap(), org.uuid.clone(), tech.uuid.clone(), msp.uuid.clone());
+            async move { RemovedMember::record_with_msp(&org, &tech, &msp, &conn).await.map_err(|e| e.to_string()) }
+        };
+        let destination = {
+            let conn = pool.get().await.unwrap();
+            let d = EventDestination::new(
+                Some(org.uuid.clone()),
+                None,
+                "SIEM".into(),
+                EventKind::Webhook,
+                tech.uuid.clone(),
+            );
+            async move {
+                d.insert_capped(MAX_DESTINATIONS, &conn)
+                    .await
+                    .map(|added| added == DestinationAdded::Yes)
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let (removal, destination) = match first {
+            First::Removal => {
+                let removal = tokio::spawn(removal);
+                tokio::time::sleep(TO_REACH_ITS_LOCK).await;
+                let destination = tokio::spawn(destination);
+                (removal, destination)
+            }
+            First::Destination => {
+                let destination = tokio::spawn(destination);
+                tokio::time::sleep(TO_REACH_ITS_LOCK).await;
+                let removal = tokio::spawn(removal);
+                (removal, destination)
+            }
+        };
+        tokio::time::sleep(TO_REACH_ITS_LOCK).await;
+        assert!(!removal.is_finished() && !destination.is_finished(), "both wait for the third");
+        held.commit_after(Duration::ZERO).await.unwrap();
+        assert_eq!(removal.await.unwrap(), Ok(()), "the removal is recorded");
+        assert_eq!(destination.await.unwrap(), Ok(true), "the destination is added");
+        let recorded = RemovedMember::try_find(&org.uuid, &tech.uuid, &conn).await.unwrap().expect("the record");
+        assert!(recorded.with_msp);
+        assert_eq!(EventDestination::find_by_org(&org.uuid, &conn).await.len(), 1);
+    }
+
+    mod a_removal_with_the_msp_then_an_event_destination {
+        #[rocket::async_test]
+        #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
+        async fn on_postgresql() {
+            super::removal_and_destination(super::First::Removal).await;
+        }
+    }
+
+    mod an_event_destination_then_a_removal_with_the_msp {
+        #[rocket::async_test]
+        #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
+        async fn on_postgresql() {
+            super::removal_and_destination(super::First::Destination).await;
+        }
     }
 }
