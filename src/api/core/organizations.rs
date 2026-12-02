@@ -1010,7 +1010,7 @@ async fn get_collection_users(
 }
 
 #[derive(FromForm)]
-struct OrgIdData {
+pub(super) struct OrgIdData {
     #[field(name = "organizationId")]
     organization_id: OrganizationId,
 }
@@ -2328,8 +2328,10 @@ async fn bulk_public_keys(
 }
 
 use super::ciphers::CipherData;
-use super::ciphers::update_cipher_from_data;
-// Keykeeper: an import makes new items (keykeeper_cipher_versions).
+use super::ciphers::prepare_cipher_from_data;
+// Keykeeper: an import makes new items (keykeeper_cipher_versions), and is
+// saved whole or not at all (keykeeper_whole_saves).
+use super::keykeeper_whole_saves::{Import, told_of_import};
 use crate::db::models::ItemSave;
 
 // The import endpoint only ever uses the name/id/external_id of a collection.
@@ -2345,7 +2347,7 @@ struct ImportCollectionData {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ImportData {
+pub(super) struct ImportData {
     ciphers: Vec<CipherData>,
     collections: Vec<ImportCollectionData>,
     collection_relationships: Vec<RelationsData>,
@@ -2362,12 +2364,11 @@ struct RelationsData {
 
 // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/Tools/Controllers/ImportCiphersController.cs#L62
 #[post("/ciphers/import-organization?<query..>", data = "<data>")]
-async fn post_org_import(
+pub(super) async fn post_org_import(
     query: OrgIdData,
     data: Json<ImportData>,
     headers: OrgMemberHeaders,
     conn: DbConn,
-    nt: Notify<'_>,
 ) -> EmptyResult {
     let org_id = query.organization_id;
     if org_id != headers.membership.org_uuid {
@@ -2425,6 +2426,11 @@ async fn post_org_import(
             err!(Compact, "The current user isn't allowed to create new collections")
         }
     }
+    // Keykeeper: the new folders, the items, and their links to their folders
+    // are saved in one transaction once every item is checked too, or not at
+    // all (keykeeper_whole_saves; DESIGN.md, "Key changes and imports:
+    // everything or nothing").
+    let mut import = Import::default();
     let mut collections: Vec<CollectionId> = Vec::with_capacity(data.collections.len());
     for col in data.collections {
         let existing = col.id.as_ref().and_then(|col_id| existing_collections.get(col_id));
@@ -2432,8 +2438,9 @@ async fn post_org_import(
             collection.uuid.clone()
         } else {
             let new_collection = Collection::new(org_id.clone(), col.name, col.external_id);
-            new_collection.save(&conn).await?;
-            new_collection.uuid
+            let collection_uuid = new_collection.uuid.clone();
+            import.collections.push(new_collection);
+            collection_uuid
         };
 
         collections.push(collection_uuid);
@@ -2441,42 +2448,36 @@ async fn post_org_import(
 
     let headers: Headers = headers.into();
 
-    // Keykeeper: each item goes into its folders as soon as it's saved, and
-    // an item that can't be saved stops the import, rather than being
-    // skipped: no item of this import is ever outside the folders it named.
+    // Keykeeper: each item is saved at the same moment as its links to its
+    // folders, and an item that can't be saved stops the import, rather than
+    // being skipped: no item of this import is ever outside the folders it
+    // named.
     for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
         // Always clear folder_id's via an organization import
         cipher_data.folder_id = None;
         // Replace the client-provided, unvalidated organizationId with the real target org
         cipher_data.organization_id = Some(org_id.clone());
-        let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
-        if let Err(e) = update_cipher_from_data(
-            &mut cipher,
-            cipher_data,
-            &headers,
-            Some(collections.clone()),
-            &conn,
-            &nt,
-            UpdateType::None,
-            ItemSave::New,
-        )
-        .await
-        {
-            if Cipher::find_by_uuid(&cipher.uuid, &conn).await.is_some() {
-                cipher.delete(&conn).await?;
-            }
-            return Err(e);
-        }
+        let cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
+        let mut item =
+            prepare_cipher_from_data(cipher, cipher_data, &headers, Some(&collections), &conn, ItemSave::New).await?;
         for col_index in relations.get(&index).into_iter().flatten() {
             let Some(col_id) = collections.get(*col_index) else {
                 err!(Compact, "Invalid collection relationship")
             };
-            CollectionCipher::save(&cipher.uuid, col_id, &conn).await?;
+            item.collections.push(col_id.clone());
         }
+        import.items.push(item);
     }
 
-    let mut user = headers.user;
-    user.update_revision(&conn).await
+    let told = told_of_import(&headers.user.uuid, &org_id, &collections, &conn).await;
+    import.save(&headers.user.uuid, &conn).await?;
+
+    // Keykeeper: the import is saved, so this only logs a failure: an error
+    // here would have it imported again.
+    for user_id in &told {
+        User::update_uuid_revision(user_id, &conn).await;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

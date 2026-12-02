@@ -66,8 +66,10 @@ pub use self::keykeeper_billing::{
     BillingCustomer, BillingEvent, ProviderAnswer, plans_a_provider_set, write_provider_answer,
 };
 pub use self::keykeeper_browser_autofill::{BrowserAutofillMode, OrgBrowserAutofill};
+#[cfg(test)]
+pub use self::keykeeper_cipher_versions::KEY_CHANGE_ALLOWANCE;
 pub use self::keykeeper_cipher_versions::{
-    CipherVersion, History, ItemSave, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, encrypted_size,
+    CipherVersion, History, ItemSave, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, encrypted_size, lock_own_items,
 };
 pub use self::keykeeper_event_streaming::{
     Added as DestinationAdded, EventDelivery, EventDestination, Kind as EventKind, MAX_DESTINATIONS,

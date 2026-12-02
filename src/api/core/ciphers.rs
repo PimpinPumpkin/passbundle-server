@@ -31,7 +31,11 @@ use crate::{
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
 };
 
-use super::{folders::FolderData, sends::SIZE_525_MB};
+use super::{
+    folders::FolderData,
+    keykeeper_whole_saves::{ArchiveChange, Import, PreparedItem},
+    sends::SIZE_525_MB,
+};
 
 pub fn routes() -> Vec<Route> {
     // Note that many routes have an `admin` variant; this seems to be
@@ -429,42 +433,42 @@ async fn enforce_personal_ownership_policy(data: Option<&CipherData>, headers: &
     Ok(())
 }
 
+// Keykeeper: upstream's `update_cipher_from_data` in its parts, in its order:
+// what it checks before it changes anything stored (`check_cipher_data`),
+// the attachments it changes (`changed_attachments`), and the changes to the
+// item's fields, with their checks (`set_cipher_data`). Below them,
+// `update_cipher_from_data` saves one item with them, and
+// `prepare_cipher_from_data` readies one that's saved in one transaction with
+// others: an import's, or a key change's (DESIGN.md, "Key changes and
+// imports: everything or nothing").
+
 // Keykeeper: `save` says what the save does to the item's history
 // (keykeeper_cipher_versions): a new item, an edit of an existing one, or the
-// same contents under a rotated key.
-#[expect(clippy::too_many_arguments, reason = "Upstream's arguments, plus what the save does to history")]
-pub async fn update_cipher_from_data(
+// same contents under a rotated key. Sets whose the item is, and says whether
+// it's moving into an organization, and what the save does to its history.
+async fn check_cipher_data(
     cipher: &mut Cipher,
-    data: CipherData,
+    data: &CipherData,
     headers: &Headers,
-    shared_to_collections: Option<Vec<CollectionId>>,
+    shared_to_collections: Option<&[CollectionId]>,
     conn: &DbConn,
-    nt: &Notify<'_>,
-    ut: UpdateType,
-    save: ItemSave,
-) -> EmptyResult {
-    // Cleanup cipher data, like removing the 'Response' key.
-    // This key is somewhere generated during Javascript so no way for us this fix this.
-    // Also, upstream only retrieves keys they actually want to store, and thus skip the 'Response' key.
-    // We do not mind which data is in it, the keep our model more flexible when there are upstream changes.
-    // But, we at least know we do not need to store and return this specific key.
-    fn clean_cipher_data(mut json_data: Value) -> Value {
-        if let Some(items) = json_data.as_array_mut() {
-            for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                item.remove("response");
-            }
-        }
-        json_data
+    ut: &UpdateType,
+    save: &ItemSave,
+) -> ApiResult<(bool, History)> {
+    // Keykeeper: a key change saves nothing new, only what's there already,
+    // encrypted again (DESIGN.md, "Key changes and imports").
+    if !matches!(save, ItemSave::Rotation) {
+        enforce_personal_ownership_policy(Some(data), headers, conn).await?;
     }
-
-    enforce_personal_ownership_policy(Some(&data), headers, conn).await?;
 
     // Check that the client isn't updating an existing cipher with stale data.
     // And only perform this check when not importing ciphers, else the date/time check will fail.
-    if ut != UpdateType::None
-        && let Some(dt) = data.last_known_revision_date
+    // Keykeeper: a key change sends no updates either, but must never replace
+    // an edit made on another device with this one's older copy.
+    if (*ut != UpdateType::None || matches!(save, ItemSave::Rotation))
+        && let Some(dt) = &data.last_known_revision_date
     {
-        match NaiveDateTime::parse_from_str(&dt, "%+") {
+        match NaiveDateTime::parse_from_str(dt, "%+") {
             // ISO 8601 format
             Err(err) => warn!("Error parsing LastKnownRevisionDate '{}': {err}", dt.escape_debug()),
             Ok(dt) if cipher.updated_at.signed_duration_since(dt).num_seconds() > 1 => {
@@ -483,7 +487,7 @@ pub async fn update_cipher_from_data(
     // send them back exactly as stored, encrypted, so a change shows here
     // even though the addresses don't (DESIGN.md, "Folders and permissions").
     if matches!(save, ItemSave::Edit)
-        && ut != UpdateType::None
+        && *ut != UpdateType::None
         && data.r#type == 1
         && let Some(org_id) = cipher.organization_uuid.clone()
     {
@@ -509,9 +513,9 @@ pub async fn update_cipher_from_data(
     // Keykeeper: the item as it's stored before this edit, kept as a past
     // version if the edit changes it, or forgotten when a personal item moves
     // into an organization (DESIGN.md, "Item history").
-    let history = History::of(&save, cipher, transfer_cipher);
+    let history = History::of(save, cipher, transfer_cipher);
 
-    if let Some(org_id) = data.organization_id {
+    if let Some(org_id) = data.organization_id.clone() {
         match Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &org_id, conn).await {
             None => err!("You don't have permission to add item to organization"),
             Some(member) => {
@@ -524,7 +528,7 @@ pub async fn update_cipher_from_data(
                 // A non-empty list of collections implies the caller already validated the user's write
                 // access to them, so we can move the cipher into the organization on that basis.
                 // Write access to the cipher itself only counts when it already belongs to this organization.
-                if shared_to_collections.as_ref().is_some_and(|cols| !cols.is_empty())
+                if shared_to_collections.is_some_and(|cols| !cols.is_empty())
                     || member.has_full_access()
                     || (!transfer_cipher && cipher.is_write_accessible_to_user(&headers.user.uuid, conn).await)
                 {
@@ -550,8 +554,21 @@ pub async fn update_cipher_from_data(
         err!("Invalid folder", "Folder does not exist or belongs to another user");
     }
 
+    Ok((transfer_cipher, history))
+}
+
+// Keykeeper: the item's attachments with the names and keys a save gives
+// them, not saved yet.
+async fn changed_attachments(
+    cipher: &Cipher,
+    attachments2: Option<HashMap<AttachmentId, Attachments2Data>>,
+    conn: &DbConn,
+    save: &ItemSave,
+) -> ApiResult<Vec<Attachment>> {
+    let mut changed = Vec::new();
+
     // Modify attachments name and keys when rotating
-    if let Some(attachments) = data.attachments2 {
+    if let Some(attachments) = attachments2 {
         for (id, attachment) in attachments {
             let Some(mut saved_att) = Attachment::find_by_id(&id, conn).await else {
                 // Warn and continue here.
@@ -563,6 +580,11 @@ pub async fn update_cipher_from_data(
             };
 
             if saved_att.cipher_uuid != cipher.uuid {
+                // Keykeeper: stopping here would leave the item's other
+                // attachments under the old key, so a key change is refused.
+                if matches!(save, ItemSave::Rotation) {
+                    err!("Attachment is not owned by the cipher")
+                }
                 // Warn and break here since cloning ciphers provides attachment data but will not be cloned.
                 // If we error out here it will break the whole cloning and causes empty ciphers to appear.
                 warn!("Attachment is not owned by the cipher");
@@ -572,9 +594,32 @@ pub async fn update_cipher_from_data(
             saved_att.akey = Some(attachment.key);
             saved_att.file_name = attachment.file_name;
 
-            saved_att.save(conn).await?;
+            changed.push(saved_att);
         }
     }
+
+    Ok(changed)
+}
+
+// Keykeeper: changes the item's fields to `data`'s, once its type, its type's
+// data, and its size are checked. Nothing is saved.
+fn set_cipher_data(cipher: &mut Cipher, data: CipherData, save: &ItemSave) -> EmptyResult {
+    // Cleanup cipher data, like removing the 'Response' key.
+    // This key is somewhere generated during Javascript so no way for us this fix this.
+    // Also, upstream only retrieves keys they actually want to store, and thus skip the 'Response' key.
+    // We do not mind which data is in it, the keep our model more flexible when there are upstream changes.
+    // But, we at least know we do not need to store and return this specific key.
+    fn clean_cipher_data(mut json_data: Value) -> Value {
+        if let Some(items) = json_data.as_array_mut() {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                item.remove("response");
+            }
+        }
+        json_data
+    }
+
+    // Keykeeper: the largest the item may be, from its size as it's stored.
+    let max_bytes = save.max_bytes(encrypted_size(cipher));
 
     let type_data_opt = match data.r#type {
         1 => data.login,
@@ -617,24 +662,79 @@ pub async fn update_cipher_from_data(
     cipher.reprompt = data.reprompt.filter(|r| *r == RepromptType::None as i32 || *r == RepromptType::Password as i32);
 
     // Keykeeper: no item over MAX_ITEM_BYTES encrypted (attachments are
-    // stored apart), and the item saved together with its history, in one
-    // transaction.
-    if encrypted_size(cipher) > MAX_ITEM_BYTES {
-        err!(format!(
-            "This item is too large to save. Items can be up to {} KB, not counting attachments.",
-            MAX_ITEM_BYTES / 1024
-        ))
+    // stored apart), or a little over it on a key change (ItemSave::max_bytes),
+    // which doesn't say which item it is: the server can't read its name.
+    if encrypted_size(cipher) > max_bytes {
+        let kb = MAX_ITEM_BYTES / 1024;
+        err!(if matches!(save, ItemSave::Rotation) {
+            format!(
+                "One of your items is too large to encrypt with a new key, so nothing was changed. Items can be up to {kb} KB, not counting attachments."
+            )
+        } else {
+            format!("This item is too large to save. Items can be up to {kb} KB, not counting attachments.")
+        })
     }
-    CipherVersion::save_item(cipher, history, &headers.user.uuid, conn).await?;
-    cipher.move_to_folder(data.folder_id, &headers.user.uuid, conn).await?;
-    cipher.set_favorite(data.favorite, &headers.user.uuid, conn).await?;
+    Ok(())
+}
 
-    match data.archived_date {
-        Some(dt_str) => match NaiveDateTime::parse_from_str(&dt_str, "%+") {
-            Ok(dt) => cipher.set_archived_at(dt, &headers.user.uuid, conn).await?,
-            Err(err) => warn!("Error parsing ArchivedDate '{}': {err}", dt_str.escape_debug()),
-        },
-        None => cipher.unarchive(&headers.user.uuid, conn).await?,
+// Keykeeper: an item ready to be saved in one transaction with others
+// (keykeeper_whole_saves): checked and changed as `update_cipher_from_data`
+// checks and changes the one item it saves, with nothing saved. It sends no
+// updates, as an import and a key change never do.
+pub(super) async fn prepare_cipher_from_data(
+    mut cipher: Cipher,
+    mut data: CipherData,
+    headers: &Headers,
+    shared_to_collections: Option<&[CollectionId]>,
+    conn: &DbConn,
+    save: ItemSave,
+) -> ApiResult<PreparedItem> {
+    let (_, history) =
+        check_cipher_data(&mut cipher, &data, headers, shared_to_collections, conn, &UpdateType::None, &save).await?;
+    let attachments = changed_attachments(&cipher, data.attachments2.take(), conn, &save).await?;
+    let (folder, favorite) = (data.folder_id.take(), data.favorite);
+    let archived = ArchiveChange::of(data.archived_date.take());
+    set_cipher_data(&mut cipher, data, &save)?;
+    Ok(PreparedItem {
+        cipher,
+        history,
+        attachments,
+        folder,
+        favorite,
+        archived,
+        collections: Vec::new(),
+    })
+}
+
+#[expect(clippy::too_many_arguments, reason = "Upstream's arguments, plus what the save does to history")]
+pub async fn update_cipher_from_data(
+    cipher: &mut Cipher,
+    mut data: CipherData,
+    headers: &Headers,
+    shared_to_collections: Option<Vec<CollectionId>>,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+    ut: UpdateType,
+    save: ItemSave,
+) -> EmptyResult {
+    // Keykeeper: upstream's checks and changes, in its order (above).
+    let (transfer_cipher, history) =
+        check_cipher_data(cipher, &data, headers, shared_to_collections.as_deref(), conn, &ut, &save).await?;
+    for attachment in changed_attachments(cipher, data.attachments2.take(), conn, &save).await? {
+        attachment.save(conn).await?;
+    }
+    let (folder_id, favorite, archived_date) = (data.folder_id.take(), data.favorite, data.archived_date.take());
+    set_cipher_data(cipher, data, &save)?;
+
+    // Keykeeper: the item saved together with its history, in one transaction.
+    CipherVersion::save_item(cipher, history, &headers.user.uuid, conn).await?;
+    cipher.move_to_folder(folder_id, &headers.user.uuid, conn).await?;
+    cipher.set_favorite(favorite, &headers.user.uuid, conn).await?;
+
+    match ArchiveChange::of(archived_date) {
+        ArchiveChange::Archive(dt) => cipher.set_archived_at(dt, &headers.user.uuid, conn).await?,
+        ArchiveChange::Keep => {}
+        ArchiveChange::Unarchive => cipher.unarchive(&headers.user.uuid, conn).await?,
     }
 
     if ut != UpdateType::None {
@@ -664,7 +764,7 @@ pub async fn update_cipher_from_data(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ImportData {
+pub(super) struct ImportData {
     ciphers: Vec<CipherData>,
     folders: Vec<FolderData>,
     folder_relationships: Vec<RelationsData>,
@@ -680,7 +780,12 @@ struct RelationsData {
 }
 
 #[post("/ciphers/import", data = "<data>")]
-async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+pub(super) async fn post_ciphers_import(
+    data: Json<ImportData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     enforce_personal_ownership_policy(None, &headers, &conn).await?;
 
     let data: ImportData = data.into_inner();
@@ -694,14 +799,18 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     // Read and create the folders
     let existing_folders: HashSet<Option<FolderId>> =
         Folder::find_by_user(&headers.user.uuid, &conn).await.into_iter().map(|f| Some(f.uuid)).collect();
+    // Keykeeper: the new folders and the items are saved together once every item is checked, or not at all
+    // (keykeeper_whole_saves; DESIGN.md, "Key changes and imports: everything or nothing").
+    let mut import = Import::default();
     let mut folders: Vec<FolderId> = Vec::with_capacity(data.folders.len());
     for folder in data.folders {
         let folder_id = if existing_folders.contains(&folder.id) {
             folder.id.unwrap()
         } else {
-            let mut new_folder = Folder::new(headers.user.uuid.clone(), folder.name);
-            new_folder.save(&conn).await?;
-            new_folder.uuid
+            let new_folder = Folder::new(headers.user.uuid.clone(), folder.name);
+            let folder_id = new_folder.uuid.clone();
+            import.folders.push(new_folder);
+            folder_id
         };
 
         folders.push(folder_id);
@@ -717,18 +826,24 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     // Read and create the ciphers
     for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
         let folder_id = relations_map.get(&index).and_then(|i| folders.get(*i).cloned());
-        cipher_data.folder_id = folder_id;
+        // Keykeeper: one of their folders or a new one, which isn't saved yet, so it's set once the item is checked.
+        cipher_data.folder_id = None;
         // A personal import always creates personal ciphers, the organization ID is ignored instead of rejected
         // Upstream: https://github.com/bitwarden/server/blob/b06b81c1fb33ce9c9872b96397ba2b4d879b66af/src/Api/Tools/Controllers/ImportCiphersController.cs#L58
         cipher_data.organization_id = None;
 
-        let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
-        update_cipher_from_data(&mut cipher, cipher_data, &headers, None, &conn, &nt, UpdateType::None, ItemSave::New)
-            .await?;
+        let cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
+        let mut item = prepare_cipher_from_data(cipher, cipher_data, &headers, None, &conn, ItemSave::New).await?;
+        item.folder = folder_id;
+        import.items.push(item);
     }
+    import.save(&headers.user.uuid, &conn).await?;
 
+    // Keykeeper: the import is saved, so this only logs a failure: an error here would have it imported again.
     let mut user = headers.user;
-    user.update_revision(&conn).await?;
+    if let Err(e) = user.update_revision(&conn).await {
+        warn!("Couldn't tell {}'s apps to sync after an import: {e:#?}", user.uuid);
+    }
     nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())

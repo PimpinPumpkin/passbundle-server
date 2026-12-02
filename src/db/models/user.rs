@@ -223,6 +223,8 @@ impl User {
         Ok(())
     }
 
+    // Keykeeper: a key change ends sessions the same way, in its own
+    // transaction (keykeeper_whole_saves, `end_sessions`): change both.
     pub async fn reset_security_stamp(&mut self, conn: &DbConn) -> EmptyResult {
         self.security_stamp = get_uuid();
         // Keykeeper: every web vault tab's reload key goes with the sessions

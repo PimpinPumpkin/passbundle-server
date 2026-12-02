@@ -20,10 +20,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            AuthRequest, AuthRequestId, Cipher, CipherId, CipherVersion, Device, DeviceId, DeviceType,
-            DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation,
-            ItemSave, KeyId, MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationId, Send, SendId, User, UserId, UserKdfType, UserSettings,
+            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
+            EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, ItemSave, KeyId,
+            MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType, Organization,
+            OrganizationId, Send, SendId, User, UserId, UserKdfType,
         },
     },
     mail,
@@ -31,10 +31,11 @@ use crate::{
 };
 
 use super::{
-    ciphers::{CipherData, update_cipher_from_data},
+    ciphers::{CipherData, prepare_cipher_from_data},
     keykeeper_device_approval::{
         SignInMethod, approval_can_sign_in, valid_access_code, valid_approval_key, valid_public_key, with_location,
     },
+    keykeeper_whole_saves::{KeyChange, own_attachments},
     sends::SendData,
 };
 
@@ -888,7 +889,7 @@ struct UpdateResetPasswordData {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct KeyData {
+pub(super) struct KeyData {
     account_unlock_data: RotateAccountUnlockData,
     account_keys: RotateAccountKeys,
     account_data: RotateAccountData,
@@ -1013,8 +1014,10 @@ fn validate_keydata(
 }
 
 #[post("/accounts/key-management/rotate-user-account-keys", data = "<data>")]
-async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
-    // TODO: See if we can wrap everything within a SQL Transaction. If something fails it should revert everything.
+pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+    // Keykeeper: everything that can refuse the change is checked first. Then all of it is saved in one
+    // transaction, which refuses it too if anything checked here has changed since (keykeeper_whole_saves;
+    // DESIGN.md, "Key changes and imports: everything or nothing").
     let data: KeyData = data.into_inner();
 
     if !headers.user.check_valid_password(&data.old_master_key_authentication_hash) {
@@ -1029,8 +1032,6 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
     let user_id = &headers.user.uuid;
 
-    // TODO: Ideally we'd do everything after this point in a single transaction.
-
     let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;
     let mut existing_folders = Folder::find_by_user(user_id, &conn).await;
     let mut existing_emergency_access = EmergencyAccess::find_all_confirmed_by_grantor_uuid(user_id, &conn).await;
@@ -1038,6 +1039,8 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     // We only rotate the reset password key if it is set.
     existing_memberships.retain(|m| m.reset_password_key.is_some());
     let mut existing_sends = Send::find_by_user(user_id, &conn).await;
+    // Keykeeper: read again before saving, as all of these are.
+    let existing_attachments = own_attachments(user_id, &conn).await?;
 
     validate_keydata(
         &data,
@@ -1059,7 +1062,6 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
             };
 
             saved_folder.name = folder_data.name;
-            saved_folder.save(&conn).await?;
         }
     }
 
@@ -1072,7 +1074,6 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         };
 
         saved_emergency_access.key_encrypted = Some(emergency_access_data.key_encrypted);
-        saved_emergency_access.save(&conn).await?;
     }
 
     // Update reset password data
@@ -1084,7 +1085,6 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         };
 
         membership.reset_password_key = Some(reset_password_data.reset_password_key);
-        membership.save(&conn).await?;
     }
 
     // Update send data
@@ -1095,72 +1095,56 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
         // Like upstream, only the key changes on rotation
         send.akey = send_data.key;
-        send.save(&conn).await?;
     }
 
     // Update cipher data
+    let mut items = Vec::with_capacity(existing_ciphers.len());
     for cipher_data in data.account_data.ciphers {
         if cipher_data.organization_id.is_none() {
-            let Some(saved_cipher) =
-                cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter_mut().find(|c| &c.uuid == id))
+            // Keykeeper: each is taken as it's found, so an item in the request twice is refused: only one of
+            // the two could be saved.
+            let Some(saved_cipher) = cipher_data
+                .id
+                .as_ref()
+                .and_then(|id| existing_ciphers.iter().position(|c| &c.uuid == id))
+                .map(|found| existing_ciphers.swap_remove(found))
             else {
                 err!("Cipher doesn't exist")
             };
 
-            // Prevent triggering cipher updates via WebSockets by settings UpdateType::None
+            // Saving these sends no cipher updates via WebSockets.
             // The user sessions are invalidated because all the ciphers were re-encrypted and thus triggering an update could cause issues.
             // We force the users to logout after the user has been saved to try and prevent these issues.
-            update_cipher_from_data(
-                saved_cipher,
-                cipher_data,
-                &headers,
-                None,
-                &conn,
-                &nt,
-                UpdateType::None,
-                ItemSave::Rotation,
-            )
-            .await?;
+            items.push(
+                prepare_cipher_from_data(saved_cipher, cipher_data, &headers, None, &conn, ItemSave::Rotation).await?,
+            );
         }
     }
 
     // Update user data
-    let mut user = headers.user;
-
-    user.private_key = Some(data.account_keys.user_key_encrypted_account_private_key);
-    user.set_password(
-        &data.account_unlock_data.master_password_unlock_data.master_key_authentication_hash,
-        Some(data.account_unlock_data.master_password_unlock_data.master_key_encrypted_user_key),
-        true,
-        None,
-        &conn,
-    )
-    .await?;
-
-    let save_result = user.save(&conn).await;
-
-    // Keykeeper: settings saved with the old key can't be read with the new
-    // one; the next app to save them writes them anew (keykeeper_user_settings).
-    // Only once the new key is saved, and never failing the rotation.
-    if save_result.is_ok()
-        && let Err(e) = UserSettings::delete_by_user(&user.uuid, &conn).await
-    {
-        warn!("Couldn't forget settings after a key rotation: {e:#?}");
-    }
-    // Keykeeper: and so can't the past versions of their own items
-    // (keykeeper_cipher_versions). Organizations' items keep theirs.
-    if save_result.is_ok()
-        && let Err(e) = CipherVersion::delete_all_by_owner(&user.uuid, &conn).await
-    {
-        warn!("Couldn't forget earlier versions of items after a key rotation: {e:#?}");
-    }
+    // Keykeeper: and everything above with it, or nothing. Nothing is sent to other devices until it's saved.
+    let mut change = KeyChange::of(headers.user, existing_attachments);
+    change.folders = existing_folders;
+    change.emergency_access = existing_emergency_access;
+    change.memberships = existing_memberships;
+    change.sends = existing_sends;
+    change.items = items;
+    let unlock = data.account_unlock_data.master_password_unlock_data;
+    let user = change
+        .save(
+            &unlock.master_key_authentication_hash,
+            unlock.master_key_encrypted_user_key,
+            data.account_keys.user_key_encrypted_account_private_key,
+            &conn,
+        )
+        .await?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
     // Adding the device uuid will prevent this.
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
-    save_result
+    Ok(())
 }
 
 #[derive(Deserialize)]
