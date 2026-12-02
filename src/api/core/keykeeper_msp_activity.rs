@@ -30,7 +30,9 @@ pub fn routes() -> Vec<Route> {
 /// and people joining it with that command; the MSP's default policies
 /// reaching it, required of it, or put back; and the MSP's templates sent to
 /// it, with the collection they go in. Plus the entry for the MSP making it a
-/// client, or for its own owner joining it to the MSP with a code. A kind left out here (single sign-on, provisioning, script tokens,
+/// client, or for its own owner joining it to the MSP with a code, and the
+/// MSP marking it as its own company or no longer (keykeeper_msp_own_company.rs).
+/// A kind left out here (single sign-on, provisioning, script tokens,
 /// and anything added later) stays the MSP's until someone decides the client
 /// should see it.
 pub(super) const CLIENT_KINDS: &[&str] = &[
@@ -48,6 +50,8 @@ pub(super) const CLIENT_KINDS: &[&str] = &[
     "client_policy_default",
     "client_template_sent",
     "templates_collection_set",
+    "own_company_marked",
+    "own_company_cleared",
 ];
 
 /// Whether someone may read an organization's view of its MSP's actions.

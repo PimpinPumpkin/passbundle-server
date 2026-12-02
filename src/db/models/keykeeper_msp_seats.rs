@@ -32,6 +32,9 @@ pub struct ClientSeats {
     pub day: String,
     pub seats: i32,
     pub org_name: String,
+    /// Whether it was marked as the MSP's own company at this reading
+    /// (keykeeper_msp_own_company.rs).
+    pub own_company: bool,
 }
 
 impl ClientSeats {

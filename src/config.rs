@@ -704,6 +704,10 @@ make_config! {
         plan_org_storage_gb_per_person: i64, true, def, 1;
         /// Organization storage at least (GB) |> PassBundle: the least an organization's plan gives for attachments, in GB, however few people are in it. Only where plans are enforced.
         plan_org_storage_min_gb: i64,   true,   def,    5;
+        /// Seats for an MSP's own company to be free |> PassBundle: in a month when an MSP's other clients come to this many prorated seats or more, the seats of the client it marked as its own company aren't billed, up to the cap below. 0 turns this off, and nobody can mark one. Only where plans are enforced.
+        msp_own_company_seats:  i64,    true,   def,    50;
+        /// Other clients' seats for each free one |> PassBundle: at most one of an MSP's own company's seats is free for every this many of its other clients' prorated seats. The rest are billed as usual. Only where plans are enforced and the number of seats above isn't 0.
+        msp_own_company_ratio:  i64,    true,   def,    5;
         /// Private networks events may go to |> PassBundle: private networks, addresses, or host names that organizations may send their events to, separated by commas, each with an optional port, for a self-hosted server whose security tools share its network: 10.0.0.0/8, 192.168.1.20:6514, [fd00::5]:443, siem.corp.example:443. Loopback only when a loopback address or network is listed itself (127.0.0.1). Link-local addresses and cloud metadata services are refused anyway. Empty: public addresses only.
         event_streaming_allowed_networks: String, false, def, String::new();
         /// Microsoft Entra sign-in for Sentinel |> PassBundle: where Sentinel destinations get their tokens, set only in the environment. https://login.microsoftonline.us for Azure Government, https://login.chinacloudapi.cn for Azure in China.
@@ -1616,6 +1620,13 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         err!(
             "`PLAN_PREMIUM_STORAGE_GB`, `PLAN_ORG_STORAGE_GB_PER_PERSON`, and `PLAN_ORG_STORAGE_MIN_GB` can't be negative"
         )
+    }
+    // Keykeeper: an MSP's own company (DESIGN.md, "An MSP's own company").
+    if !(0..=1_000_000).contains(&cfg.msp_own_company_seats) {
+        err!("`MSP_OWN_COMPANY_SEATS` must be between 0 and 1000000")
+    }
+    if !(1..=1_000_000).contains(&cfg.msp_own_company_ratio) {
+        err!("`MSP_OWN_COMPANY_RATIO` must be between 1 and 1000000")
     }
 
     if !cfg.disable_admin_token {
