@@ -1,7 +1,8 @@
 // Keykeeper: an item's files are never lost or left half made. A file moved
 // into an organization the old way (`/attachment/<id>/share`), a file
-// uploaded in one request (legacy) or two (v2), and the daily job that
-// deletes a v2 file's row whose file never came.
+// uploaded in one request (legacy) or two (v2), the daily job that deletes a
+// v2 file's row whose file never came, and links from an item to another
+// organization's shared folder, which the migration of 2026-12-02 deletes.
 // Storage is real (the attachments folder), and a stand-in makes any step
 // fail for one item's files (`storage::stand_in`). What each should leave
 // alone is compared as every row of the database, whole. See DESIGN.md,
@@ -601,3 +602,86 @@ async fn the_daily_job_deletes_only_rows_whose_file_never_came(pool: DbPool) {
 }
 
 crate::on_each_database!(the_daily_job, 2, the_daily_job_deletes_only_rows_whose_file_never_came);
+
+// ---- Links from an item to another organization's shared folder
+
+/// Problem 4: a refused move into an organization used to leave a personal
+/// item linked to the shared folder it was moving into. Moved into another
+/// organization later, the link showed it to anyone in both organizations
+/// who reaches that folder. The migration of 2026-12-02 deletes every link
+/// from an item to a shared folder of anything but the item's own
+/// organization, and nothing else: here, a personal item's link and an
+/// organization item's link to another's folder go, and every other row of
+/// the database stays as it was.
+async fn the_migration_deletes_links_to_another_organizations_folder(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let mia = mia("links", &conn).await;
+    let (_, team) = shared_item(&mia, &conn).await;
+    // Beta, where Mia moved her bank login after a refused move into Acme's
+    // Team, and Zoe, in both, who reaches Team but nothing of Beta's.
+    let beta = Organization::find_by_uuid(&mia.in_beta.org_uuid, &conn).await.unwrap();
+    let zoe = User::find_by_mail(&format!("zoe-{}@example.test", mia.who), &conn).await.unwrap();
+    join(&zoe, &mia.acme, MembershipType::User, &conn).await;
+    keykeeper_folder_permissions::save_user(&zoe.uuid, &team.uuid, &Grid::ALL, &conn).await.unwrap();
+    let beta_team = Collection::new(beta.uuid.clone(), "old:beta-team".to_owned(), None);
+    beta_team.save(&conn).await.unwrap();
+    let mut moved = Cipher::find_by_uuid(&mia.bank.uuid, &conn).await.unwrap();
+    moved.user_uuid = None;
+    moved.organization_uuid = Some(beta.uuid.clone());
+    moved.save(&conn).await.unwrap();
+    CollectionCipher::save(&moved.uuid, &beta_team.uuid, &conn).await.unwrap();
+    // The links a refused move left: the bank login's, from before it moved,
+    // and the card's, still personal.
+    for item in [&moved.uuid, &mia.card.uuid] {
+        let (item, team) = (item.clone(), team.uuid.clone());
+        conn.run(move |conn| {
+            diesel::insert_into(ciphers_collections::table)
+                .values((ciphers_collections::cipher_uuid.eq(item), ciphers_collections::collection_uuid.eq(team)))
+                .execute(conn)
+        })
+        .await
+        .unwrap();
+    }
+    let seen_by_zoe = async |conn: &DbConn| -> Vec<CipherId> {
+        let mut seen: Vec<CipherId> =
+            Cipher::find_by_user_visible(&zoe.uuid, conn).await.into_iter().map(|c| c.uuid).collect();
+        seen.sort_by_key(ToString::to_string);
+        seen
+    };
+    assert!(seen_by_zoe(&conn).await.contains(&moved.uuid), "the stale link shows Zoe Beta's item");
+
+    let before = conn.every_row().await;
+    conn.migrate_again_from("2026-12-02-000000").await;
+    let after = conn.every_row().await;
+    // Besides when the migration ran.
+    let mut what_changed = changed(&before, &after);
+    what_changed.retain(|table| table != "__diesel_schema_migrations");
+    assert_eq!(what_changed, vec!["ciphers_collections".to_owned()], "only links change");
+    let gone: Vec<&String> =
+        before["ciphers_collections"].iter().filter(|r| !after["ciphers_collections"].contains(r)).collect();
+    assert_eq!(gone.len(), 2, "the two stale links: {gone:?}");
+    for row in &gone {
+        assert!(row.contains(team.uuid.as_ref()), "{row}");
+        assert!(row.contains(moved.uuid.as_ref()) || row.contains(mia.card.uuid.as_ref()), "{row}");
+    }
+    assert!(!seen_by_zoe(&conn).await.contains(&moved.uuid), "Zoe doesn't see Beta's item");
+    // Acme's item stays in Team, and Beta's in Beta's.
+    let links: Vec<(CipherId, CollectionId)> = {
+        let mut links = conn
+            .run(|conn| {
+                ciphers_collections::table
+                    .select((ciphers_collections::cipher_uuid, ciphers_collections::collection_uuid))
+                    .load::<(CipherId, CollectionId)>(conn)
+            })
+            .await
+            .unwrap();
+        links.sort_by_key(|(c, f)| (c.to_string(), f.to_string()));
+        links
+    };
+    let mut kept = vec![(mia.shared.uuid.clone(), team.uuid.clone()), (moved.uuid.clone(), beta_team.uuid.clone())];
+    kept.sort_by_key(|(c, f)| (c.to_string(), f.to_string()));
+    assert_eq!(links, kept);
+}
+
+crate::on_each_database!(stale_links, 1, the_migration_deletes_links_to_another_organizations_folder);

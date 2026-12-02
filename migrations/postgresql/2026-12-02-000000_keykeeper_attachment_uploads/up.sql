@@ -21,3 +21,19 @@ CREATE TABLE attachment_uploads (
 
 CREATE INDEX attachment_uploads_created_at ON attachment_uploads (created_at);
 
+-- A move into an organization refused partway left the item personal and
+-- linked to the shared folder it was moving into, until December 2026. Such
+-- a link gives no one the item: every way to reach an item through a shared
+-- folder goes through a membership of the item's own organization. Moved
+-- into another organization later, though, the item showed to anyone in
+-- both who reaches that folder. Nothing links an item to another
+-- organization's shared folder now, so every link that does is one of
+-- these, and goes.
+DELETE FROM ciphers_collections
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM ciphers
+    JOIN collections ON collections.org_uuid = ciphers.organization_uuid
+    WHERE ciphers.uuid = ciphers_collections.cipher_uuid
+      AND collections.uuid = ciphers_collections.collection_uuid
+);
