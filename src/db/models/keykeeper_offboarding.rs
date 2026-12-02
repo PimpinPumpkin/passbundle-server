@@ -10,7 +10,7 @@ use diesel::prelude::*;
 
 use crate::{
     api::EmptyResult,
-    db::{DbConn, keykeeper_schema::removed_members},
+    db::{DbConn, DbConnInner, keykeeper_schema::removed_members},
     error::MapResult,
 };
 
@@ -43,28 +43,32 @@ impl RemovedMember {
         revoked: bool,
         conn: &DbConn,
     ) -> EmptyResult {
-        let row = Self {
+        let row = Self::removed(org_uuid, user_uuid, msp, revoked);
+        conn.run(move |conn| conn.transaction(|conn| row.write(conn)).map_res("Error recording a removal")).await
+    }
+
+    /// The record `record` writes.
+    pub(super) fn removed(org_uuid: &OrganizationId, user_uuid: &UserId, msp: Option<&MspId>, revoked: bool) -> Self {
+        Self {
             org_uuid: org_uuid.clone(),
             user_uuid: user_uuid.clone(),
             removed_at: Utc::now().naive_utc(),
             msp_uuid: msp.cloned(),
             revoked,
             with_msp: false,
-        };
-        conn.run(move |conn| {
-            conn.transaction(|conn| {
-                diesel::delete(
-                    removed_members::table
-                        .filter(removed_members::org_uuid.eq(&row.org_uuid))
-                        .filter(removed_members::user_uuid.eq(&row.user_uuid)),
-                )
-                .execute(conn)?;
-                diesel::insert_into(removed_members::table).values(&row).execute(conn)?;
-                Ok::<(), diesel::result::Error>(())
-            })
-            .map_res("Error recording a removal")
-        })
-        .await
+        }
+    }
+
+    /// `record`'s writes, inside a transaction the caller holds (a removal,
+    /// keykeeper_stale_memberships): an earlier record replaced.
+    pub(super) fn write(&self, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::delete(
+            removed_members::table
+                .filter(removed_members::org_uuid.eq(&self.org_uuid))
+                .filter(removed_members::user_uuid.eq(&self.user_uuid)),
+        )
+        .execute(conn)?;
+        diesel::insert_into(removed_members::table).values(self).execute(conn).map(drop)
     }
 
     /// Records that removing their MSP took this person out of the
@@ -74,36 +78,49 @@ impl RemovedMember {
     /// the person's and the organization's locks from its start
     /// (`crate::db::write_locked`, `lock_person_then_organization`): a write
     /// elsewhere at the same moment makes it wait its turn instead of
-    /// failing.
+    /// failing. A removal with its MSP writes it in the removal's own
+    /// transaction (`Membership::remove`); this is for someone kept out the
+    /// way whoever invited them to an MSP's staff is.
     pub async fn record_with_msp(
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
         msp: &MspId,
         conn: &DbConn,
     ) -> EmptyResult {
-        let row = Self {
+        let row = Self::with_msp(org_uuid, user_uuid, msp);
+        conn.run(move |conn| {
+            crate::db::write_locked(conn, lock_person_then_organization(&row.user_uuid, &row.org_uuid), |conn| {
+                row.write_unless_known(conn)
+            })
+            .map_res("Error recording a removal")
+        })
+        .await
+    }
+
+    /// The record `record_with_msp` writes.
+    pub(super) fn with_msp(org_uuid: &OrganizationId, user_uuid: &UserId, msp: &MspId) -> Self {
+        Self {
             org_uuid: org_uuid.clone(),
             user_uuid: user_uuid.clone(),
             removed_at: Utc::now().naive_utc(),
             msp_uuid: Some(msp.clone()),
             revoked: false,
             with_msp: true,
-        };
-        conn.run(move |conn| {
-            crate::db::write_locked(conn, lock_person_then_organization(&row.user_uuid, &row.org_uuid), |conn| {
-                let known = removed_members::table
-                    .filter(removed_members::org_uuid.eq(&row.org_uuid))
-                    .filter(removed_members::user_uuid.eq(&row.user_uuid))
-                    .count()
-                    .get_result::<i64>(conn)?;
-                if known == 0 {
-                    diesel::insert_into(removed_members::table).values(&row).execute(conn)?;
-                }
-                Ok::<(), diesel::result::Error>(())
-            })
-            .map_res("Error recording a removal")
-        })
-        .await
+        }
+    }
+
+    /// `record_with_msp`'s writes, inside a transaction the caller holds:
+    /// only where there's no record of them yet.
+    pub(super) fn write_unless_known(&self, conn: &mut DbConnInner) -> QueryResult<()> {
+        let known = removed_members::table
+            .filter(removed_members::org_uuid.eq(&self.org_uuid))
+            .filter(removed_members::user_uuid.eq(&self.user_uuid))
+            .count()
+            .get_result::<i64>(conn)?;
+        if known == 0 {
+            diesel::insert_into(removed_members::table).values(self).execute(conn)?;
+        }
+        Ok(())
     }
 
     /// The record for someone in an organization. An error is an error, so
@@ -188,13 +205,13 @@ impl RemovedMember {
 fn lock_person_then_organization<'a>(
     person: &'a UserId,
     org: &'a OrganizationId,
-) -> impl FnOnce(&mut crate::db::DbConnInner) -> Result<(), diesel::result::Error> + 'a {
+) -> impl FnOnce(&mut DbConnInner) -> Result<(), diesel::result::Error> + 'a {
     move |conn| {
         #[cfg(not(postgresql))]
         let _ = (person, org);
         match conn {
             #[cfg(postgresql)]
-            crate::db::DbConnInner::Postgresql(conn) => {
+            DbConnInner::Postgresql(conn) => {
                 use crate::db::schema::{organizations, users};
                 users::table
                     .filter(users::uuid.eq(person))
@@ -211,7 +228,7 @@ fn lock_person_then_organization<'a>(
                     .map(drop)
             }
             #[cfg(sqlite)]
-            crate::db::DbConnInner::Sqlite(_) => Ok(()),
+            DbConnInner::Sqlite(_) => Ok(()),
         }
     }
 }

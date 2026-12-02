@@ -28,9 +28,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Collection, CustomRole, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient,
-            MspEvent, MspId, MspInvite, MspMembership, MspRole, MspStaff, OrgSetup, Organization, OrganizationId,
-            RemovedMember, TechnicianAccess, User, UserId, effective_joining,
+            Collection, CustomRole, MemberHealth, Membership, MembershipId, MembershipStatus, MembershipType, Msp,
+            MspClient, MspEvent, MspId, MspInvite, MspMembership, MspRole, MspStaff, OrgSetup, Organization,
+            OrganizationId, RemovalRecord, RemovedMember, TechnicianAccess, User, UserId, effective_joining,
             keykeeper_roles::{self, CustomPermissions, Permission},
         },
     },
@@ -296,6 +296,8 @@ impl Grant {
 /// be confirmed, recorded as the MSP's. Leaves any membership they already
 /// have alone, since the client granted it, and never adds someone the client
 /// removed or revoked (keykeeper_offboarding.rs). Says whether it added one.
+/// Keykeeper: their revision date is the caller's to move once it's saved,
+/// which for a move to another MSP is once the move is (keykeeper_msp_link).
 pub(super) async fn add_msp_membership(
     msp_id: &MspId,
     org_id: &OrganizationId,
@@ -313,7 +315,7 @@ pub(super) async fn add_msp_membership(
     member.atype = grant.atype as i32;
     member.access_all = grant.access_all;
     member.status = MembershipStatus::Accepted as i32;
-    member.save(conn).await?;
+    member.add_for_msp(conn).await?;
     MspMembership::new(member.uuid.clone(), msp_id.clone()).insert(conn).await?;
     if let Some(custom) = &grant.custom {
         keykeeper_roles::set(&member.uuid, Some(custom), conn).await?;
@@ -360,6 +362,7 @@ pub(super) async fn sync_staff_memberships(
         match Membership::find_by_user_and_org(&staff.user_uuid, &client.org_uuid, conn).await {
             None if reached && allowed => {
                 if add_msp_membership(msp_id, &client.org_uuid, &staff.user_uuid, &grant, invited_by, conn).await? {
+                    User::update_uuid_revision(&staff.user_uuid, conn).await;
                     let words = Some(grant.in_words().to_owned());
                     change.record("client_staff_added", &client.org_uuid, words, conn).await?;
                 }
@@ -1452,21 +1455,27 @@ async fn remove_organization_msp(org_id: OrganizationId, headers: Headers, conn:
     if caller.atype != MembershipType::Owner as i32 || caller_is_msp {
         err_code!("Only the organization's own owners can remove its MSP", rocket::http::Status::Forbidden.code)
     }
-    Ok(Json(detach_msp(&org_id, client, &headers, "client_removed_msp", &conn).await?))
+    let (summary, removed) = detach_msp(&org_id, client, &headers, "client_removed_msp", &conn).await?;
+    // Keykeeper: each removal is saved by now.
+    for user in &removed {
+        User::update_uuid_revision(user, &conn).await;
+    }
+    Ok(Json(summary))
 }
 
 /// Takes an MSP out of one of its clients, for removing it and for moving to
 /// another (keykeeper_msp_link.rs): the MSP's people and what they made there
 /// go, the organization keeps how people join, its preset, and the collection
 /// people who join get as its own, and the MSP's activity log records `event`
-/// by the client's owner. Answers with what went, for the owner to see.
+/// by the client's owner. Answers with what went, for the owner to see, and
+/// whom it took out, whose revision dates the caller moves once it's saved.
 pub(super) async fn detach_msp(
     org_id: &OrganizationId,
     client: MspClient,
     headers: &Headers,
     event: &'static str,
     conn: &DbConn,
-) -> Result<Value, crate::error::Error> {
+) -> Result<(Value, Vec<UserId>), crate::error::Error> {
     let msp_id = client.msp_uuid.clone();
     let msp_name = Msp::find_by_uuid(&msp_id, conn).await.map(|m| m.name).unwrap_or_default();
     // Fails closed: if the MSP's memberships can't be read, nothing changes
@@ -1480,10 +1489,17 @@ pub(super) async fn detach_msp(
         }
     }
     // What they made here stops working first, while it's still known whose it was.
-    let mut summary = super::keykeeper_offboarding::cut_msp_out(org_id, &msp_id, &people, conn).await?;
+    let mut summary = super::keykeeper_offboarding::cut_msp_out(org_id, &people, conn).await?;
+    // Keykeeper: each removal whole, with the client's record that they were
+    // taken out with the MSP, so joining an MSP with a code later doesn't
+    // keep them out; a removal or revocation the client made itself stays as
+    // it was (DESIGN.md, "Taken out with the MSP"). Their revision dates move
+    // once it's saved: the caller moves them.
+    let mut removed = Vec::new();
     for member in Membership::find_by_org(org_id, conn).await {
-        if ours.contains(&member.uuid) {
-            member.delete(conn).await?;
+        if ours.contains(&member.uuid) && member.remove(Some(RemovalRecord::WithMsp(msp_id.clone())), conn).await? {
+            MemberHealth::forget_unless_seen(&member.user_uuid, conn).await?;
+            removed.push(member.user_uuid);
         }
     }
     // How people join stays as it was: a client that followed its MSP's
@@ -1515,7 +1531,10 @@ pub(super) async fn detach_msp(
     for member in Membership::find_by_org(org_id, conn).await {
         if ours.contains(&member.uuid) {
             people.insert(member.user_uuid.clone());
-            member.delete(conn).await?;
+            if member.remove(None, conn).await? {
+                MemberHealth::forget_unless_seen(&member.user_uuid, conn).await?;
+                removed.push(member.user_uuid);
+            }
         }
     }
     // The MSP keeps a record that the client removed it.
@@ -1524,5 +1543,5 @@ pub(super) async fn detach_msp(
     summary["msp"] = json!({ "id": msp_id, "name": msp_name });
     summary["peopleRemoved"] = json!(people.len());
     summary["installCommandRemoved"] = json!(true);
-    Ok(summary)
+    Ok((summary, removed))
 }

@@ -46,6 +46,7 @@ mod keykeeper_stale_saves;
 pub mod keykeeper_two_step;
 mod keykeeper_user_settings;
 mod keykeeper_vault_lock;
+mod keykeeper_whole_removals;
 mod keykeeper_whole_saves;
 mod organizations;
 mod public;

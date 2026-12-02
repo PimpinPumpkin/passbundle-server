@@ -75,9 +75,9 @@ pub use self::keykeeper_cipher_versions::{
     CipherVersion, History, ItemSave, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, encrypted_size, lock_own_items,
 };
 pub use self::keykeeper_event_streaming::{
-    Added as DestinationAdded, EventDelivery, EventDestination, Kind as EventKind, MAX_DESTINATIONS,
+    Added as DestinationAdded, EVENT_EXTRAS, EventDelivery, EventDestination, Kind as EventKind, MAX_DESTINATIONS,
     MAX_SCOPES_PER_PERSON, Secrets as EventSecrets, Settings as EventSettings, WAKE, describe as describe_event,
-    destination_target, save_with_extras,
+    destination_target, member_as_target, save_with_extras,
 };
 // Keykeeper: a family's invite link (`src/api/core/keykeeper_family_link.rs`).
 pub use self::keykeeper_family_link::{
@@ -105,8 +105,8 @@ pub use self::keykeeper_msp::CLIENT_ONLY_EVENTS;
 // Keykeeper: an organization that already uses PassBundle joins an MSP
 // (`src/api/core/keykeeper_msp_link.rs`).
 pub use self::keykeeper_msp_link::{
-    MAX_OPEN_LINK_CODES, MspLinkCode, begin_write, commit as commit_write, find_link_code, rollback as rollback_write,
-    shown_link_code,
+    MAX_OPEN_LINK_CODES, MspLinkCode, begin_write, begin_write_after, commit as commit_write, find_link_code,
+    rollback as rollback_write, shown_link_code,
 };
 pub use self::keykeeper_msp_own_company::MspOwnCompany;
 pub use self::keykeeper_msp_seats::ClientSeats;
@@ -133,7 +133,7 @@ pub use self::keykeeper_stale_saves::{
 #[cfg(test)]
 pub use self::keykeeper_stale_memberships::{CONTACT_CHANGED, MEMBERSHIP_CHANGED};
 pub use self::keykeeper_stale_memberships::{
-    ContactColumn, ContactRead, GrantsRemoved, MemberColumn, MemberEdit, MemberRead, RoleChange,
+    ContactColumn, ContactRead, GrantsRemoved, MemberColumn, MemberEdit, MemberRead, RemovalRecord, RoleChange,
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{

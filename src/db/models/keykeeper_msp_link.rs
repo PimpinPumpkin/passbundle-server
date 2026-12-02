@@ -10,6 +10,8 @@
 // over several of the server's own steps on the request's connection
 // (`begin_write`, `commit`, `rollback`), so it all happens or none of it does.
 
+use std::collections::HashSet;
+
 use chrono::{NaiveDateTime, TimeDelta};
 use diesel::prelude::*;
 
@@ -226,23 +228,51 @@ pub async fn find_link_code(typed: &str, now: NaiveDateTime, conn: &DbConn) -> O
 /// time. End it with `commit`, or `rollback` on any error. A connection
 /// dropped with it still open is discarded by the pool, which rolls it back.
 pub async fn begin_write(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    begin_write_after(&HashSet::new(), org, conn).await
+}
+
+/// `begin_write`, which on PostgreSQL first locks these people's accounts,
+/// `FOR KEY SHARE`, in the order of their ids, and only then the
+/// organization: every transaction that locks a person and an organization
+/// takes the person first. A move to another MSP locks this way everyone it
+/// may take out or add, whose accounts its records and new memberships name,
+/// so an event destination one of them adds at that moment (their account,
+/// then the organization) waits for it, or it for the destination, instead
+/// of each holding what the other waits for. An account that's gone has
+/// nothing to lock.
+pub async fn begin_write_after(people: &HashSet<UserId>, org: &OrganizationId, conn: &DbConn) -> EmptyResult {
     #[cfg(not(postgresql))]
-    let _ = org;
+    let _ = (people, org);
     let begun: Result<(), diesel::result::Error> = db_run! { conn:
         sqlite {
             diesel::connection::AnsiTransactionManager::begin_transaction_sql(conn, "BEGIN IMMEDIATE")
         }
         postgresql {
-            use crate::db::schema::organizations;
+            use crate::db::schema::{organizations, users};
             use diesel::{connection::TransactionManager, pg::PgConnection};
             type Manager = <PgConnection as Connection>::TransactionManager;
             Manager::begin_transaction(conn)?;
-            let locked = organizations::table
-                .filter(organizations::uuid.eq(org))
-                .select(organizations::uuid)
-                .for_update()
-                .first::<OrganizationId>(conn)
-                .map(|_| ());
+            let mut ordered: Vec<&UserId> = people.iter().collect();
+            ordered.sort_by_cached_key(ToString::to_string);
+            let locked = ordered
+                .into_iter()
+                .try_for_each(|person| {
+                    users::table
+                        .filter(users::uuid.eq(person))
+                        .select(users::uuid)
+                        .for_key_share()
+                        .first::<UserId>(conn)
+                        .optional()
+                        .map(drop)
+                })
+                .and_then(|()| {
+                    organizations::table
+                        .filter(organizations::uuid.eq(org))
+                        .select(organizations::uuid)
+                        .for_update()
+                        .first::<OrganizationId>(conn)
+                        .map(drop)
+                });
             if locked.is_err() {
                 drop(Manager::rollback_transaction(conn));
             }
@@ -275,7 +305,7 @@ mod tests {
 
     #[test]
     fn a_new_code_is_24_characters_of_the_alphabet() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for _ in 0..200 {
             let code = new_link_code();
             assert_eq!(code.len(), 24, "{code}");
@@ -289,8 +319,8 @@ mod tests {
     fn every_character_of_the_alphabet_turns_up() {
         // 120 bits make 24 characters of 5 bits each, with none left over or
         // stuck: across many codes, each position takes every character.
-        let mut first = std::collections::HashSet::new();
-        let mut last = std::collections::HashSet::new();
+        let mut first = HashSet::new();
+        let mut last = HashSet::new();
         for _ in 0..2000 {
             let code = new_link_code();
             first.insert(code.as_bytes()[0]);

@@ -331,21 +331,25 @@ async fn leave_organization(org_id: OrganizationId, headers: OrgMemberHeaders, c
         err!("The last owner can't leave")
     }
 
-    log_event(
+    // Keykeeper: leaving is remembered as a removal is, in the removal's
+    // transaction, so an install command they kept only lets them ask to join
+    // again (keykeeper_offboarding.rs); the event, and the rest, once it's
+    // saved (keykeeper_stale_memberships, `remove`).
+    let left = super::keykeeper_offboarding::MemberEvent::by(
         EventType::OrganizationUserLeft,
-        &membership.uuid,
-        &org_id,
+        &membership,
         &headers.user.uuid,
         headers.device.atype,
         &headers.ip.ip,
         &conn,
     )
     .await;
-
-    // Keykeeper: leaving is remembered as a removal is, so an install command
-    // they kept only lets them ask to join again (keykeeper_offboarding.rs).
-    super::keykeeper_offboarding::before_leaving(&membership, &conn).await?;
-    membership.delete(&conn).await
+    if !membership.remove(Some(super::keykeeper_offboarding::LEAVING), &conn).await? {
+        return Ok(());
+    }
+    membership.after_removed(&conn).await?;
+    left.log(&conn).await;
+    super::keykeeper_offboarding::after_leaving(&membership, &conn).await
 }
 
 #[get("/organizations/<org_id>")]
@@ -2233,7 +2237,7 @@ async fn delete_member(
     delete_member_impl(&org_id, &member_id, &headers, &conn, &nt).await
 }
 
-async fn delete_member_impl(
+pub(super) async fn delete_member_impl(
     org_id: &OrganizationId,
     member_id: &MembershipId,
     headers: &AdminHeaders,
@@ -2267,25 +2271,31 @@ async fn delete_member_impl(
         }
     }
     // Keykeeper: an MSP's people don't remove the client's own owners, and a
-    // removal holds (keykeeper_offboarding.rs).
+    // removal holds (keykeeper_offboarding.rs): the organization's record of
+    // it is saved with it, in one transaction (keykeeper_stale_memberships,
+    // `remove`), and the event, the push, and the rest go once it's saved.
     super::keykeeper_offboarding::protect_own_owner(&member_to_delete, &headers.user, "remove", conn).await?;
-    super::keykeeper_offboarding::before_removal(
+    let removal = super::keykeeper_offboarding::removal(
         &member_to_delete,
         super::keykeeper_offboarding::By::Member(&headers.user),
         conn,
     )
-    .await?;
-
-    log_event(
+    .await;
+    let removed = super::keykeeper_offboarding::MemberEvent::by(
         EventType::OrganizationUserRemoved,
-        &member_to_delete.uuid,
-        org_id,
+        &member_to_delete,
         &headers.user.uuid,
         headers.device.atype,
         &headers.ip.ip,
         conn,
     )
     .await;
+    if !member_to_delete.remove(removal.record(), conn).await? {
+        return Ok(());
+    }
+    member_to_delete.after_removed(conn).await?;
+    removal.after(conn).await?;
+    removed.log(conn).await;
 
     if let Some(user) = User::find_by_uuid(&member_to_delete.user_uuid, conn).await {
         nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
@@ -2299,8 +2309,7 @@ async fn delete_member_impl(
             Invitation::take(&user.email, conn).await;
         }
     }
-
-    member_to_delete.delete(conn).await
+    Ok(())
 }
 
 #[post("/organizations/<org_id>/users/public-keys", data = "<data>")]

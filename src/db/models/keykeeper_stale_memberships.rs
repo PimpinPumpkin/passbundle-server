@@ -13,9 +13,14 @@
 // - An edit's shared folders, groups, and custom role are written in the
 //   same transaction as the membership (`MemberEdit`), so a refused edit
 //   changes nothing.
+// - A removal is one transaction too (`Membership::remove`): the member's
+//   shared folders, groups, single sign-on link, membership, and the
+//   organization's record of it, holding the membership's row from its
+//   start, so an edit at the same moment comes wholly before or after it.
 //
 // See DESIGN.md, "Key changes and imports: everything or nothing",
-// "Memberships and legacy contacts from an old copy".
+// "Memberships and legacy contacts from an old copy" and "Removing someone
+// from an organization: all or nothing".
 
 use std::collections::HashSet;
 
@@ -26,7 +31,7 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{membership_permissions, revoked_until_accepted},
+        keykeeper_schema::{keykeeper_sso_links, membership_permissions, revoked_until_accepted},
         schema::{collections, emergency_access, groups_users, users_collections, users_organizations},
         write_locked,
     },
@@ -34,8 +39,9 @@ use crate::{
 };
 
 use super::{
-    CollectionId, EmergencyAccess, GroupId, MemberHealth, Membership, MembershipId, MembershipStatus, SignedIn, User,
-    UserId, keykeeper_folder_permissions::Grid, keykeeper_roles::CustomPermissions, keykeeper_stale_saves::lock_row,
+    CollectionId, EmergencyAccess, GroupId, MemberHealth, Membership, MembershipId, MembershipStatus, MspId,
+    OrganizationId, RemovedMember, SignedIn, User, UserId, keykeeper_folder_permissions::Grid,
+    keykeeper_roles::CustomPermissions, keykeeper_stale_saves::lock_row,
 };
 
 /// A membership changed between its request's read and its save.
@@ -184,6 +190,45 @@ fn lock_person(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         #[cfg(sqlite)]
         DbConnInner::Sqlite(_) => {
             let _ = user;
+            Ok(())
+        }
+    }
+}
+
+/// What a removal records for the organization, in its transaction
+/// (keykeeper_offboarding).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovalRecord {
+    /// It removed them (for one of its MSP's people, with that MSP),
+    /// replacing an earlier record, as `RemovedMember::record` does.
+    Removed(Option<MspId>),
+    /// They were taken out with its MSP, unless it has a record of them
+    /// already, as `RemovedMember::record_with_msp` does.
+    WithMsp(MspId),
+}
+
+/// A removal's first locks on PostgreSQL, before the membership's row: the
+/// member's account, `FOR KEY SHARE`, as a save of the membership takes it,
+/// and then the organization's row, `FOR KEY SHARE`, the lock its record's
+/// foreign key takes anyway. Taken before the membership, so nothing that
+/// holds the organization for update (a move to another MSP, a record of
+/// someone taken out with one, an event destination) waits for a removal
+/// that holds the membership. On SQLite the transaction holds the write
+/// lock already.
+fn lock_for_removal(user: &UserId, org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+    lock_person(user, conn)?;
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => crate::db::schema::organizations::table
+            .filter(crate::db::schema::organizations::uuid.eq(org))
+            .select(crate::db::schema::organizations::uuid)
+            .for_key_share()
+            .first::<OrganizationId>(pg)
+            .optional()
+            .map(drop),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => {
+            let _ = org;
             Ok(())
         }
     }
@@ -366,28 +411,102 @@ impl Membership {
         self.after_saved(conn).await
     }
 
-    /// A removal's first lock, before it deletes the member's shared folders,
-    /// groups, and link: the membership's row (`FOR UPDATE` on PostgreSQL),
-    /// as a save takes it before those. A removal outside a transaction holds
-    /// it only for the moment; inside one (a move to another MSP takes the old
-    /// MSP's people out in one), until it ends, so a save of the membership
-    /// and its removal go one at a time instead of each holding what the
-    /// other waits for. On SQLite the transaction holds the write lock.
-    pub(super) async fn lock_for_removal(&self, conn: &DbConn) -> EmptyResult {
-        let id = self.uuid.clone();
+    /// A new membership the server made for one of an MSP's people, added
+    /// whole as upstream's save adds it, without moving their revision date:
+    /// the caller moves it once its transaction is saved. Inside a move to
+    /// another MSP, writing the account's row could wait for something the
+    /// person's own request holds while it waits for the move.
+    pub async fn add_for_msp(&self, conn: &DbConn) -> EmptyResult {
+        self.save_keeping_recovery_key(conn).await
+    }
+
+    /// Removes the member from the organization in one transaction: their
+    /// grants to its shared folders (with our grids), their groups, their
+    /// link to its single sign-on, the membership with what goes with it,
+    /// and `record`, the organization's record of the removal. Nothing is
+    /// written if any of it fails, and none of it if the membership is gone
+    /// by the time its row is locked: the answer says whether it was
+    /// removed. It writes no account's row: the member's revision date moves
+    /// once it's saved (`after_removed`). Inside a transaction the caller
+    /// holds (a move to another MSP), it's a savepoint in it.
+    pub async fn remove(&self, record: Option<RemovalRecord>, conn: &DbConn) -> ApiResult<bool> {
+        let member = self;
         conn.run(move |conn| {
-            lock_row!(
+            write_locked(
                 conn,
-                users_organizations,
-                users_organizations::uuid,
-                &id,
-                users_organizations::uuid,
-                MembershipId
+                |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, conn),
+                |conn| member.delete_whole(record.as_ref(), conn),
             )
-            .map(drop)
         })
         .await
         .map_res("Error removing user from organization")
+    }
+
+    /// `remove`'s writes, past its first locks: the membership's row
+    /// (`FOR UPDATE` on PostgreSQL, as a save takes it), and then everything
+    /// that goes with it.
+    fn delete_whole(&self, record: Option<&RemovalRecord>, conn: &mut DbConnInner) -> QueryResult<bool> {
+        let row = lock_row!(
+            conn,
+            users_organizations,
+            users_organizations::uuid,
+            &self.uuid,
+            users_organizations::uuid,
+            MembershipId
+        )?;
+        if row.is_none() {
+            return Ok(false);
+        }
+        // Their grants to the organization's shared folders, as they are now
+        // (`CollectionUser::delete_all_by_user_and_org`). Our grid's row goes
+        // with each (ON DELETE CASCADE).
+        let theirs: Vec<CollectionId> = users_collections::table
+            .filter(users_collections::user_uuid.eq(&self.user_uuid))
+            .inner_join(collections::table.on(collections::uuid.eq(users_collections::collection_uuid)))
+            .filter(collections::org_uuid.eq(&self.org_uuid))
+            .select(users_collections::collection_uuid)
+            .order(users_collections::collection_uuid)
+            .load(conn)?;
+        for collection in theirs {
+            diesel::delete(
+                users_collections::table
+                    .filter(users_collections::user_uuid.eq(&self.user_uuid))
+                    .filter(users_collections::collection_uuid.eq(&collection)),
+            )
+            .execute(conn)?;
+        }
+        diesel::delete(groups_users::table.filter(groups_users::users_organizations_uuid.eq(&self.uuid)))
+            .execute(conn)?;
+        // Their link to the organization's single sign-on, so sessions it
+        // started stop refreshing (keykeeper_sso::sso_session_live) and someone
+        // who comes back links again.
+        diesel::delete(
+            keykeeper_sso_links::table
+                .filter(keykeeper_sso_links::org_uuid.eq(&self.org_uuid))
+                .filter(keykeeper_sso_links::user_uuid.eq(&self.user_uuid)),
+        )
+        .execute(conn)?;
+        // Its custom role, hold, and the MSP's mark go with it (ON DELETE
+        // CASCADE).
+        diesel::delete(users_organizations::table.filter(users_organizations::uuid.eq(&self.uuid))).execute(conn)?;
+        match record {
+            Some(RemovalRecord::Removed(msp)) => {
+                RemovedMember::removed(&self.org_uuid, &self.user_uuid, msp.as_ref(), false).write(conn)?;
+            }
+            Some(RemovalRecord::WithMsp(msp)) => {
+                RemovedMember::with_msp(&self.org_uuid, &self.user_uuid, msp).write_unless_known(conn)?;
+            }
+            None => {}
+        }
+        Ok(true)
+    }
+
+    /// What upstream's delete did besides the rows, once a removal is
+    /// saved: the member's revision date, and their own passwords' numbers
+    /// once no organization sees them (keykeeper_member_health).
+    pub async fn after_removed(&self, conn: &DbConn) -> EmptyResult {
+        User::update_uuid_revision(&self.user_uuid, conn).await;
+        MemberHealth::forget_unless_seen(&self.user_uuid, conn).await.map(drop)
     }
 
     /// An edit of the member: `columns` (their type, and access to all

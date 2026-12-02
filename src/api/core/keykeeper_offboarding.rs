@@ -30,18 +30,19 @@
 //
 // See DESIGN.md, "Offboarding", in the meta repo.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, net::IpAddr};
 
 use serde_json::{Value, json};
 
 use crate::{
+    CONFIG,
     api::EmptyResult,
     db::{
         DbConn,
         models::{
-            EventDestination, JoinSeal, Membership, MembershipStatus, MembershipType, MspClient, MspId, MspMembership,
-            MspRole, Organization, OrganizationId, RemovedMember, ScimToken, ScriptToken, SealKind, SsoConfig, User,
-            UserId,
+            EVENT_EXTRAS, Event, EventDestination, EventType, JoinSeal, Membership, MembershipStatus, MembershipType,
+            MspClient, MspId, MspMembership, MspRole, Organization, OrganizationId, RemovalRecord, RemovedMember,
+            ScimToken, ScriptToken, SealKind, SsoConfig, User, UserId, member_as_target,
         },
     },
     util::format_date,
@@ -190,43 +191,140 @@ async fn tell_msp(
     .await
 }
 
-/// Before the organization's own people (or its directory) remove someone:
-/// their invitation and staff seals go, so no app vouches for them again,
-/// and the organization remembers it. For one of its MSP's people, the event
-/// destinations they set up for it go too, and the MSP hears of it. When the
-/// MSP's own people remove one of theirs, nothing is remembered: its console
-/// manages its people.
-pub(super) async fn before_removal(member: &Membership, by: By<'_>, conn: &DbConn) -> EmptyResult {
+/// What removing someone means for offboarding, read before the removal:
+/// the organization's record of it, saved in the removal's transaction
+/// (`Membership::remove`), and what goes once it's saved (`Removal::after`).
+pub(super) struct Removal<'a> {
+    org: OrganizationId,
+    user: UserId,
+    email: Option<String>,
+    /// The MSP, for one of its people the organization's own people (or its
+    /// directory) remove.
+    msp: Option<MspId>,
+    record: Option<RemovalRecord>,
+    by: By<'a>,
+}
+
+/// Before the organization's own people (or its directory) remove someone,
+/// reading only: the organization remembers it, and for one of its MSP's
+/// people, the event destinations they set up for it go too, and the MSP
+/// hears of it. When the MSP's own people remove one of theirs, nothing is
+/// remembered: its console manages its people.
+pub(super) async fn removal<'a>(member: &Membership, by: By<'a>, conn: &DbConn) -> Removal<'a> {
     let org = &member.org_uuid;
-    let email = email_of(&member.user_uuid, conn).await;
-    if let Some(email) = &email {
-        JoinSeal::set(org, email, SealKind::Invite, None, conn).await?;
-        JoinSeal::set(org, email, SealKind::Staff, None, conn).await?;
-    }
-    match MspMembership::find_by_membership(&member.uuid, conn).await {
-        Some(_) if msp_side(org, by, conn).await => Ok(()),
-        Some(ours) => {
-            RemovedMember::record(org, &member.user_uuid, Some(&ours.msp_uuid), false, conn).await?;
-            delete_destinations(org, &HashSet::from([member.user_uuid.clone()]), conn).await?;
-            tell_msp(&ours.msp_uuid, "client_removed_staff", org, email.as_deref(), by, conn).await
-        }
-        None => RemovedMember::record(org, &member.user_uuid, None, false, conn).await,
+    let (msp, record) = match MspMembership::find_by_membership(&member.uuid, conn).await {
+        Some(_) if msp_side(org, by, conn).await => (None, None),
+        Some(ours) => (Some(ours.msp_uuid.clone()), Some(RemovalRecord::Removed(Some(ours.msp_uuid)))),
+        None => (None, Some(RemovalRecord::Removed(None))),
+    };
+    Removal {
+        org: org.clone(),
+        user: member.user_uuid.clone(),
+        email: email_of(&member.user_uuid, conn).await,
+        msp,
+        record,
+        by,
     }
 }
 
-/// Before someone leaves an organization on their own: it remembers them as
-/// it remembers someone it removed, so an install command they kept only
-/// lets them ask to join again, and an admin approves them; and their
-/// invitation and staff seals go. One of its MSP's people who leaves stays out
-/// until someone there invites them again: the MSP's staff changes don't add
-/// them back.
-pub(super) async fn before_leaving(member: &Membership, conn: &DbConn) -> EmptyResult {
+impl Removal<'_> {
+    /// What the removal records, in its transaction.
+    pub(super) fn record(&self) -> Option<RemovalRecord> {
+        self.record.clone()
+    }
+
+    /// Once the removal is saved: their invitation and staff seals go, so no
+    /// app vouches for them again, and for one of its MSP's people the event
+    /// destinations they set up there go too, and the MSP hears of it.
+    pub(super) async fn after(self, conn: &DbConn) -> EmptyResult {
+        if let Some(email) = &self.email {
+            JoinSeal::set(&self.org, email, SealKind::Invite, None, conn).await?;
+            JoinSeal::set(&self.org, email, SealKind::Staff, None, conn).await?;
+        }
+        if let Some(msp) = &self.msp {
+            delete_destinations(&self.org, &HashSet::from([self.user.clone()]), conn).await?;
+            tell_msp(msp, "client_removed_staff", &self.org, self.email.as_deref(), self.by, conn).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The event log's entry for someone removed or leaving, as `log_event`
+/// (or, for provisioning, `log_scim_event`) logs it, made before the removal
+/// and logged once it's saved. Event destinations get the member as they
+/// were, read before the removal: by the time it's logged their membership
+/// is gone, and the target read then would have only its id.
+pub(super) struct MemberEvent {
+    event: Event,
+    target: Value,
+}
+
+impl MemberEvent {
+    /// By someone in the organization, from their device (`log_event`).
+    pub(super) async fn by(
+        event_type: EventType,
+        member: &Membership,
+        actor: &UserId,
+        device_type: i32,
+        ip: &IpAddr,
+        conn: &DbConn,
+    ) -> Self {
+        let mut event = Event::new(event_type as i32, None);
+        event.org_user_uuid = Some(member.uuid.clone());
+        event.org_uuid = Some(member.org_uuid.clone());
+        event.act_user_uuid = Some(actor.clone());
+        event.device_type = Some(device_type);
+        event.ip_address = Some(ip.to_string());
+        Self {
+            event,
+            target: member_as_target(&member.uuid, conn).await,
+        }
+    }
+
+    /// By provisioning, with no person acting (`log_scim_event`).
+    pub(super) async fn by_directory(event_type: EventType, member: &Membership, ip: &IpAddr, conn: &DbConn) -> Self {
+        let mut event = Event::new(event_type as i32, None);
+        event.org_user_uuid = Some(member.uuid.clone());
+        event.org_uuid = Some(member.org_uuid.clone());
+        event.ip_address = Some(ip.to_string());
+        event.system_actor = Some(super::events::SYSTEM_USER_SCIM);
+        Self {
+            event,
+            target: member_as_target(&member.uuid, conn).await,
+        }
+    }
+
+    /// Once the removal is saved, when the server keeps organizations'
+    /// events. As `log_event`, a failure is logged and goes no further.
+    pub(super) async fn log(self, conn: &DbConn) {
+        if !CONFIG.org_events_enabled() {
+            return;
+        }
+        let id = self.event.uuid.as_str().to_owned();
+        EVENT_EXTRAS.insert(id.clone(), json!({ "target": self.target }));
+        if let Err(e) = self.event.save(conn).await {
+            warn!("Couldn't log an event: {e:?}");
+        }
+        // Not left behind if it wasn't streamed.
+        EVENT_EXTRAS.remove(&id);
+    }
+}
+
+/// What leaving records, in the removal's transaction: the organization
+/// remembers them as it remembers someone it removed, so an install command
+/// they kept only lets them ask to join again, and an admin approves them.
+/// One of its MSP's people who leaves stays out until someone there invites
+/// them again: the MSP's staff changes don't add them back.
+pub(super) const LEAVING: RemovalRecord = RemovalRecord::Removed(None);
+
+/// Once someone who left is out: their invitation and staff seals go.
+pub(super) async fn after_leaving(member: &Membership, conn: &DbConn) -> EmptyResult {
     let org = &member.org_uuid;
     if let Some(email) = email_of(&member.user_uuid, conn).await {
         JoinSeal::set(org, &email, SealKind::Invite, None, conn).await?;
         JoinSeal::set(org, &email, SealKind::Staff, None, conn).await?;
     }
-    RemovedMember::record(org, &member.user_uuid, None, false, conn).await
+    Ok(())
 }
 
 /// Before the organization's own people revoke one of its MSP's people: the
@@ -434,7 +532,6 @@ async fn delete_destinations(
 /// the owner to review, since an MSP may have set them up.
 pub(super) async fn cut_msp_out(
     org_id: &OrganizationId,
-    msp_id: &MspId,
     people: &HashSet<UserId>,
     conn: &DbConn,
 ) -> Result<Value, crate::error::Error> {
@@ -470,13 +567,6 @@ pub(super) async fn cut_msp_out(
 
     let destinations = delete_destinations(org_id, people, conn).await?;
     let staff_seals = JoinSeal::delete_kind(org_id, SealKind::Staff, conn).await?;
-
-    // Keykeeper: marked as taken out with the MSP, so joining an MSP with a
-    // code later doesn't keep them out; a removal or revocation the client
-    // made itself stays as it was (DESIGN.md, "Taken out with the MSP").
-    for person in people {
-        RemovedMember::record_with_msp(org_id, person, msp_id, conn).await?;
-    }
 
     let sso = SsoConfig::find(org_id, conn).await.map(|config| {
         json!({
@@ -577,8 +667,8 @@ mod tests {
         let member = join(&ana, &org, MembershipType::User, &conn).await;
         JoinSeal::set(&org.uuid, &ana.email, SealKind::Invite, Some("seal"), &conn).await.unwrap();
 
-        before_leaving(&member, &conn).await.unwrap();
-        member.delete(&conn).await.unwrap();
+        assert!(member.remove(Some(LEAVING), &conn).await.unwrap());
+        after_leaving(&member, &conn).await.unwrap();
         assert!(RemovedMember::exists(&org.uuid, &ana.uuid, &conn).await);
         assert_eq!(JoinSeal::find(&org.uuid, &ana.email, SealKind::Invite, &conn).await, None);
 
@@ -703,8 +793,11 @@ mod tests {
         let acme = client("Acme Dental", &msp, &[&mia, &tom], &conn).await;
         // Acme revoked Tom itself, before removing the MSP.
         RemovedMember::record(&acme.uuid, &tom.uuid, Some(&msp), true, &conn).await.unwrap();
-        let people = HashSet::from([mia.uuid.clone(), tom.uuid.clone()]);
-        cut_msp_out(&acme.uuid, &msp, &people, &conn).await.unwrap();
+        // Removing the MSP takes each of them out, recorded with it.
+        for user in [&mia, &tom] {
+            let member = Membership::find_by_user_and_org(&user.uuid, &acme.uuid, &conn).await.unwrap();
+            assert!(member.remove(Some(RemovalRecord::WithMsp(msp.clone())), &conn).await.unwrap());
+        }
         let mias = RemovedMember::try_find(&acme.uuid, &mia.uuid, &conn).await.unwrap().unwrap();
         assert!(mias.with_msp && !mias.revoked);
         let toms = RemovedMember::try_find(&acme.uuid, &tom.uuid, &conn).await.unwrap().unwrap();
@@ -749,7 +842,7 @@ mod tests {
     #[rocket::async_test]
     async fn a_role_confirmed_before_the_rule_is_revoked_until_its_person_accepts_it() {
         let conn = DbPool::for_test().await;
-        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let org = organization("Contoso", &conn).await;
         let olivia = person("olivia", &conn).await;
         join(&olivia, &org, MembershipType::Owner, &conn).await;
@@ -797,7 +890,7 @@ mod tests {
     #[rocket::async_test]
     async fn the_rule_never_revokes_an_organizations_last_confirmed_owner() {
         let conn = DbPool::for_test().await;
-        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let org = organization("Fabrikam", &conn).await;
         let olivia = person("olivia", &conn).await;
         let owner = join(&olivia, &org, MembershipType::Owner, &conn).await;
