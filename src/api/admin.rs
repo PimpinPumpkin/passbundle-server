@@ -655,24 +655,26 @@ async fn deauth_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Noti
     }
 
     Device::delete_all_by_user(&user.uuid, &conn).await?;
-    user.reset_security_stamp(&conn).await?;
-
-    user.save(&conn).await
+    // Keykeeper: the new stamp by itself, with every session's end
+    // (keykeeper_stale_saves).
+    user.end_sessions_now(&conn).await
 }
 
 #[post("/users/<user_id>/disable", format = "application/json")]
 async fn disable_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     let mut user = get_user_or_404(&user_id, &conn).await?;
+    // Keykeeper: saved only if the account is still as this read it
+    // (keykeeper_stale_saves).
+    let read = crate::db::models::Credentials::of(&user);
     user.reset_security_stamp(&conn).await?;
     user.enabled = false;
 
-    let save_result = user.save(&conn).await;
+    // Keykeeper: a refused change signs nobody out.
+    user.save_from(&read, &conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
-
-    save_result
+    Device::delete_all_by_user(&user.uuid, &conn).await
 }
 
 #[post("/users/<user_id>/enable", format = "application/json")]
@@ -691,8 +693,8 @@ async fn remove_2fa(user_id: UserId, token: AdminToken, conn: DbConn) -> EmptyRe
     TwoFactor::delete_all_by_user(&user.uuid, &conn).await?;
     Device::clear_twofactor_remember_by_user(&user.uuid, &conn).await?;
     two_factor::enforce_2fa_policy(&user, &ACTING_ADMIN_USER.into(), 14, &token.ip.ip, &conn).await?;
-    user.totp_recover = None;
-    user.save(&conn).await?;
+    // Keykeeper: only that column (keykeeper_stale_saves).
+    user.save_recovery_code(None, false, &conn).await?;
     watch.settle(&conn).await
 }
 

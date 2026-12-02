@@ -412,8 +412,8 @@ mod tests {
             db::{
                 DbPool,
                 models::{
-                    MembershipStatus, MembershipType, OrgAdminTwoStep, Organization, TwoFactor, TwoFactorType,
-                    TwoStepScope,
+                    Credentials, MembershipStatus, MembershipType, OrgAdminTwoStep, Organization, TwoFactor,
+                    TwoFactorType, TwoStepScope,
                 },
             },
         };
@@ -423,8 +423,9 @@ mod tests {
         // People with a master password (a hash stands in for it).
         let with_password = async |name: &str, atype: MembershipType| {
             let mut user = joined(name, atype, MembershipStatus::Confirmed, &org.uuid, &conn).await;
+            let read = Credentials::of(&user);
             user.password_hash = b"hash".to_vec();
-            user.save(&conn).await.unwrap();
+            user.save_from(&read, &conn).await.unwrap();
             user
         };
         let admin = with_password("ana", MembershipType::Admin).await;

@@ -782,8 +782,8 @@ struct AddStaffData {
 async fn end_recovery_enrollments(user_id: &UserId, conn: &DbConn) -> EmptyResult {
     for mut member in Membership::find_by_user(user_id, conn).await {
         if member.reset_password_key.is_some() {
-            member.reset_password_key = None;
-            member.save(conn).await?;
+            // Keykeeper: only that column (keykeeper_stale_saves).
+            member.forget_recovery_key(conn).await?;
         }
     }
     Ok(())

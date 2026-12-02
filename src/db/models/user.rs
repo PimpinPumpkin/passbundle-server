@@ -223,18 +223,16 @@ impl User {
         Ok(())
     }
 
-    // Keykeeper: a key change ends sessions the same way, in its own
-    // transaction (keykeeper_whole_saves, `end_sessions`): change both.
-    pub async fn reset_security_stamp(&mut self, conn: &DbConn) -> EmptyResult {
+    // Keykeeper: a new stamp, which ends every session when it's saved, in
+    // the save's transaction (`save_from`; keykeeper_whole_saves,
+    // `end_sessions`): each device's refresh token, its remembered two-step
+    // login and its phones' push addresses, any setup session for two-step
+    // login for admins, and every web vault tab's reload key once it's saved.
+    // So a save that's refused ends no session. Its callers await it, as
+    // upstream's.
+    pub fn reset_security_stamp(&mut self, _conn: &DbConn) -> impl Future<Output = EmptyResult> + use<> {
         self.security_stamp = get_uuid();
-        // Keykeeper: every web vault tab's reload key goes with the sessions
-        // this ends (keykeeper_reload_keys).
-        crate::api::core::forget_reload_keys(&self.uuid);
-        Device::rotate_refresh_tokens_by_user(&self.uuid, conn).await?;
-        // Keykeeper: and any setup session for two-step login for admins (a
-        // password change, account recovery, "Deauthorize sessions").
-        crate::db::models::TwoStepSetupSession::end_for_user(&self.uuid, conn).await?;
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
     /// Set the stamp_exception to only allow a subsequent request matching a specific route using the current security-stamp.
@@ -347,32 +345,12 @@ impl User {
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        if !crate::util::is_valid_email(&self.email) {
-            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
-        }
-
-        self.updated_at = Utc::now().naive_utc();
-
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(users::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving user")
-            }
-            postgresql, sqlite {
-                diesel::insert_into(users::table) // Insert or update
-                    .values(&*self)
-                    .on_conflict(users::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving user")
-            }
-        }
+        // Keykeeper: whole, only if what only the account's own saves change
+        // (its keys, password, KDF settings, email, and sessions) is still as
+        // this copy has it; otherwise nothing is saved. A save that means to
+        // change them is `save_from` (keykeeper_stale_saves).
+        let read = super::Credentials::of(self);
+        self.save_from(&read, conn).await
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {

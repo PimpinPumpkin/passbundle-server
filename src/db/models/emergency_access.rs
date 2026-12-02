@@ -163,26 +163,9 @@ impl EmergencyAccess {
         User::update_uuid_revision(&self.grantor_uuid, conn).await;
         self.updated_at = Utc::now().naive_utc();
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(emergency_access::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving emergency access")
-            }
-            postgresql, sqlite {
-                diesel::insert_into(emergency_access::table)
-                    .values(&*self)
-                    .on_conflict(emergency_access::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving emergency access")
-            }
-        }
+        // Keykeeper: an existing legacy contact keeps its stored key
+        // (keykeeper_stale_saves).
+        self.save_keeping_key(conn).await
     }
 
     pub async fn update_access_status_and_save(

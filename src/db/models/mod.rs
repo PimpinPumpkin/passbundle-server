@@ -38,6 +38,7 @@ mod keykeeper_script_access;
 mod keykeeper_seals;
 mod keykeeper_site_fixes;
 mod keykeeper_sso;
+mod keykeeper_stale_saves;
 mod keykeeper_two_step;
 mod keykeeper_user_settings;
 mod org_policy;
@@ -114,6 +115,13 @@ pub use self::keykeeper_password_change::OrgPasswordChange;
 pub use self::keykeeper_plans::{
     Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
     not_enforced_json, people_a_plan_reaches, plan_at, put_in_profile, put_on_organization,
+};
+// Keykeeper: no save puts back an older copy's key, password, or stamp
+// (`src/db/models/keykeeper_stale_saves.rs`).
+#[cfg(test)]
+pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, SESSION_ENDED};
+pub use self::keykeeper_stale_saves::{
+    Credentials, SignedIn, answer, check_signed_in, save_deleted_at, write_signed_in,
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{

@@ -208,15 +208,31 @@ impl CipherVersion {
     /// a write elsewhere at the same moment makes the save wait its turn
     /// instead of failing.
     pub async fn save_item(cipher: &mut Cipher, history: History, by: &UserId, conn: &DbConn) -> EmptyResult {
-        cipher.update_users_revision(conn).await;
+        Self::save_item_signed_in(cipher, history, by, None, conn).await
+    }
+
+    /// Keykeeper: `save_item`, for a personal item from its owner's session:
+    /// the transaction's first lock is their account's, and saves nothing if
+    /// the session has ended since it signed in (keykeeper_stale_saves,
+    /// `check_signed_in`). Then the item's, as a key change locks them. The
+    /// revision dates of the people who see it move once it's saved, so a
+    /// refused save writes nothing.
+    pub async fn save_item_signed_in(
+        cipher: &mut Cipher,
+        history: History,
+        by: &UserId,
+        signed_in: Option<&super::SignedIn>,
+        conn: &DbConn,
+    ) -> EmptyResult {
         cipher.updated_at = Utc::now().naive_utc();
-        let by = by.clone();
         let id = cipher.uuid.clone();
-        conn.run(move |conn| {
-            crate::db::write_locked(conn, lock_item(&id), |conn| Self::write_item(cipher, history, &by, conn))
-                .map_res("Error saving cipher")
+        let item = &*cipher;
+        super::write_signed_in(signed_in, conn, "Error saving cipher", lock_item(&id), |conn| {
+            Self::write_item(item, history, by, conn)
         })
-        .await
+        .await?;
+        cipher.update_users_revision(conn).await;
+        Ok(())
     }
 
     /// What `save_item` writes, in the caller's transaction, which holds the

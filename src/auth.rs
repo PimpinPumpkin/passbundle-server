@@ -132,6 +132,17 @@ pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
     usize::from(u16::from_be_bytes([tag[0], tag[1]])) % len
 }
 
+/// Keykeeper: a signing key for unit tests that call a route whose answer
+/// signs a link (an attachment's), made once for the test process. The
+/// server's own is made at startup (`initialize_keys`).
+#[cfg(test)]
+pub fn signing_key_for_tests() {
+    PRIVATE_RSA_KEY.get_or_init(|| {
+        let key = Rsa::generate(2048).expect("a test signing key");
+        EncodingKey::from_rsa_pem(&key.private_key_to_pem().expect("its PEM")).expect("an encoding key")
+    });
+}
+
 pub fn encode_jwt<T: Serialize>(claims: &T) -> String {
     match jsonwebtoken::encode(&JWT_HEADER, claims, PRIVATE_RSA_KEY.wait()) {
         Ok(token) => token,
@@ -756,8 +767,11 @@ impl<'r> FromRequest<'r> for Headers {
                     // If the stamp exception has been expired remove it from the database.
                     // This prevents checking this stamp exception for new requests.
                     let mut user = user;
+                    // Keykeeper: only while the account is as this read it, so a
+                    // newer exception stays (keykeeper_stale_saves).
+                    let read = crate::db::models::Credentials::of(&user);
                     user.reset_stamp_exception();
-                    if let Err(e) = user.save(&conn).await {
+                    if let Err(e) = user.save_from(&read, &conn).await {
                         error!("Error updating user: {e:#?}");
                     }
                     err_handler!("Stamp exception is expired")

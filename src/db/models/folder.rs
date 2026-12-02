@@ -76,26 +76,9 @@ impl Folder {
         User::update_uuid_revision(&self.user_uuid, conn).await;
         self.updated_at = Utc::now().naive_utc();
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(folders::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving folder")
-            }
-            postgresql, sqlite {
-                diesel::insert_into(folders::table)
-                    .values(&*self)
-                    .on_conflict(folders::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving folder")
-            }
-        }
+        // Keykeeper: an existing folder keeps its stored name
+        // (keykeeper_stale_saves).
+        self.save_keeping_name(conn).await
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {

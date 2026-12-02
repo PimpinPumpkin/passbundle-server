@@ -11,7 +11,7 @@ use crate::{
     error::MapResult,
 };
 
-use super::UserId;
+use super::{SignedIn, UserId};
 
 /// The longest encrypted settings the server keeps: generator settings are
 /// well under 2 KB encrypted, with room for more settings later.
@@ -56,28 +56,43 @@ impl UserSettings {
     /// written over the ones saved, in one statement. Two first saves at once
     /// (from two of their devices) can't both insert: the second waits for
     /// the first, and is written over it, as one after the other would be.
-    pub async fn save(user: &UserId, data: &str, conn: &DbConn) -> Result<Self, crate::error::Error> {
+    /// They're under the account's key, so from a session they're saved only
+    /// if it hasn't ended since it signed in (keykeeper_stale_saves).
+    pub async fn save(
+        user: &UserId,
+        signed_in: Option<&SignedIn>,
+        data: &str,
+        conn: &DbConn,
+    ) -> Result<Self, crate::error::Error> {
         let row = Self {
             user_uuid: user.clone(),
             data: data.to_owned(),
             revision_date: Utc::now().naive_utc(),
         };
-        conn.run(move |conn| {
-            let saved = crate::on_its_database!(
-                conn,
-                diesel::insert_into(keykeeper_user_settings::table)
-                    .values(&row)
-                    .on_conflict(keykeeper_user_settings::user_uuid)
-                    .do_update()
-                    .set((
-                        keykeeper_user_settings::data.eq(&row.data),
-                        keykeeper_user_settings::revision_date.eq(row.revision_date),
-                    ))
-                    .execute(conn)
-            );
-            saved.map_res("Error saving settings").map(|()| row)
-        })
-        .await
+        let saved = &row;
+        super::write_signed_in(
+            signed_in,
+            conn,
+            "Error saving settings",
+            |_| Ok(()),
+            |conn| {
+                crate::on_its_database!(
+                    conn,
+                    diesel::insert_into(keykeeper_user_settings::table)
+                        .values(saved)
+                        .on_conflict(keykeeper_user_settings::user_uuid)
+                        .do_update()
+                        .set((
+                            keykeeper_user_settings::data.eq(&saved.data),
+                            keykeeper_user_settings::revision_date.eq(saved.revision_date),
+                        ))
+                        .execute(conn)
+                )
+                .map(drop)
+            },
+        )
+        .await?;
+        Ok(row)
     }
 
     /// Forgets someone's settings, in the caller's transaction, which saves
@@ -130,9 +145,9 @@ mod race_tests {
         ana.save(&conn).await.unwrap();
 
         let other = pool.another_request().await;
-        UserSettings::save(&ana.uuid, FIRST, &other).await.unwrap();
+        UserSettings::save(&ana.uuid, None, FIRST, &other).await.unwrap();
         let committed = other.commit_after(ANOTHER_SAVE);
-        let saved = UserSettings::save(&ana.uuid, SECOND, &conn).await;
+        let saved = UserSettings::save(&ana.uuid, None, SECOND, &conn).await;
         committed.await.unwrap();
         assert_eq!(
             saved.map(|row| row.data).map_err(|e| e.message().to_owned()),

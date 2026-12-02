@@ -16,7 +16,7 @@ use crate::{
     config::PathType,
     db::{
         DbConn, DbPool,
-        models::{Device, OrgPolicy, OrgPolicyType, Send, SendFileId, SendId, SendType, UserId},
+        models::{Device, OrgPolicy, OrgPolicyType, Send, SendFileId, SendId, SendType, SignedIn, UserId},
     },
     util::{NumberOrString, save_temp_file},
 };
@@ -191,7 +191,7 @@ async fn get_send(send_id: SendId, headers: Headers, conn: DbConn) -> JsonResult
 }
 
 #[post("/sends", data = "<data>")]
-async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+pub(super) async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     enforce_disable_send_policy(&headers, &conn).await?;
 
     let data: SendData = data.into_inner();
@@ -201,8 +201,10 @@ async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Not
         err!("File sends should use /api/sends/file/v2")
     }
 
-    let mut send = create_send(data, headers.user.uuid)?;
-    send.save(&conn).await?;
+    let mut send = create_send(data, headers.user.uuid.clone())?;
+    // Keykeeper: its key is under the account's, so it's saved only if this
+    // session hasn't ended since it signed in (keykeeper_stale_saves).
+    send.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
     nt.send_send_update(
         UpdateType::SyncSendCreate,
         &send,
@@ -266,7 +268,7 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
         err!("Send storage limit exceeded with this file");
     }
 
-    let mut send = create_send(data, headers.user.uuid)?;
+    let mut send = create_send(data, headers.user.uuid.clone())?;
 
     let file_id = crate::crypto::generate_send_file_id();
 
@@ -278,7 +280,8 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
     o.insert(String::from("size"), Value::Number(file_length.into()));
     o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length)));
     send.data = serde_json::to_string(&data_value)?;
-    send.save(&conn).await?;
+    // Keykeeper: as a new text Send (keykeeper_stale_saves).
+    send.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
 
     Ok(Json(json!({
         "fileUploadType": 0, // 0 == Direct | 1 == Azure
@@ -467,7 +470,13 @@ async fn download_send(send_id: SendId, file_id: SendFileId, t: &str) -> Option<
 }
 
 #[put("/sends/<send_id>", data = "<data>")]
-async fn put_send(send_id: SendId, data: Json<SendData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+pub(super) async fn put_send(
+    send_id: SendId,
+    data: Json<SendData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
     enforce_disable_send_policy(&headers, &conn).await?;
 
     let data: SendData = data.into_inner();
@@ -537,7 +546,8 @@ async fn update_send_from_data(
         send.set_password(Some(&password));
     }
 
-    send.save(conn).await?;
+    // Keykeeper: as a new Send (keykeeper_stale_saves).
+    send.save_signed_in(&SignedIn::of(&headers.user), conn).await?;
     if ut != UpdateType::None {
         nt.send_send_update(ut, send, &send.update_users_revision(conn).await, &headers.device, conn).await;
     }
@@ -564,7 +574,7 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
 }
 
 #[put("/sends/<send_id>/remove-password")]
-async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+pub(super) async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     enforce_disable_send_policy(&headers, &conn).await?;
 
     let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {

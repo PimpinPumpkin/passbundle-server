@@ -674,8 +674,8 @@ async fn rotate_api_keys(org_id: OrganizationId, headers: Headers, conn: DbConn)
         if let Some(mut user) = User::find_by_uuid(&m.user_uuid, &conn).await
             && user.api_key.is_some()
         {
-            user.api_key = Some(crate::crypto::generate_api_key());
-            user.save(&conn).await?;
+            // Only that column (keykeeper_stale_saves).
+            user.save_new_api_key(false, &conn).await?;
             replaced += 1;
         }
     }
