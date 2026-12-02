@@ -1174,9 +1174,16 @@ async fn hold_unaccepted_roles(
         {
             continue;
         }
+        // Keykeeper: the status and the hold in one save, compared with what
+        // this read (keykeeper_stale_memberships).
+        let read = crate::db::models::MemberRead::of(&member, conn).await?;
         member.revoke();
-        member.save(conn).await?;
-        RevokedUntilAccepted::hold(&member.uuid, conn).await?;
+        let id = member.uuid.clone();
+        member
+            .save_from_with(&read, &[crate::db::models::MemberColumn::Status], None, conn, |c| {
+                RevokedUntilAccepted::hold_in(&id, c)
+            })
+            .await?;
         log_event(EventType::OrganizationUserRevoked, &member.uuid, org_id, actor, device_type, ip, conn).await;
     }
     Ok(())
@@ -1267,16 +1274,26 @@ async fn unaccepted_for_caller(headers: Headers, conn: DbConn) -> JsonResult {
 /// until they accept it (RevokedUntilAccepted) is restored, with upstream's
 /// checks for restoring someone; if those refuse, nothing changes.
 #[post("/keykeeper/organizations/<org_id>/accept")]
-async fn accept_membership(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn accept_membership(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
     let Some(mut member) = Membership::find_by_user_and_org(&headers.user.uuid, &org_id, &conn).await else {
         err_code!("Organization not found", Status::NotFound.code)
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = crate::db::models::MemberRead::of(&member, &conn).await?;
     if UnacceptedMembership::is(&member.uuid, &conn).await {
         let watch = Watch::user(&headers.user.uuid, &conn).await?;
         let held = RevokedUntilAccepted::is(&member.uuid, &conn).await;
         if held && member.restore() {
             OrgPolicy::check_user_allowed(&member, "restore", &conn).await?;
-            member.save(&conn).await?;
+            // Keykeeper: the status and the end of the hold in one save,
+            // only while it's still held as this read it: an owner's revoke
+            // meanwhile isn't undone (keykeeper_stale_memberships).
+            let id = member.uuid.clone();
+            member
+                .save_from_with(&read, &[crate::db::models::MemberColumn::Status], None, &conn, |c| {
+                    RevokedUntilAccepted::end_in(&id, c)
+                })
+                .await?;
         }
         UnacceptedMembership::accept(&member.uuid, &conn).await?;
         if held {

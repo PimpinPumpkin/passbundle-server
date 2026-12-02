@@ -369,11 +369,19 @@ pub(super) async fn sync_staff_memberships(
                     continue;
                 }
                 if reached {
+                    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+                    let read = crate::db::models::MemberRead::of(&member, conn).await?;
                     let changed = !grant.matches(&member, conn).await;
                     member.atype = grant.atype as i32;
                     member.access_all = grant.access_all;
-                    member.save(conn).await?;
-                    keykeeper_roles::set(&member.uuid, grant.custom.as_ref(), conn).await?;
+                    // The role and access with the custom role, in one save
+                    // compared with what this read.
+                    let edit = crate::db::models::MemberEdit {
+                        role: crate::db::models::RoleChange::Set(grant.custom.clone()),
+                        ..Default::default()
+                    };
+                    let columns = [crate::db::models::MemberColumn::Type, crate::db::models::MemberColumn::AllItems];
+                    member.save_edit(&read, &columns, &edit, conn).await?;
                     if changed {
                         let words = Some(grant.in_words().to_owned());
                         change.record("client_staff_role_changed", &client.org_uuid, words, conn).await?;

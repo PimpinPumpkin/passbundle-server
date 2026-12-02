@@ -14,8 +14,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Group, GroupUser, Invitation, Membership, MembershipStatus, MembershipType, OrgPolicy, Organization,
-            OrganizationApiKey, OrganizationId, User, invite_hours,
+            Group, GroupUser, Invitation, MemberColumn, MemberRead, Membership, MembershipStatus, MembershipType,
+            OrgPolicy, Organization, OrganizationApiKey, OrganizationId, User, invite_hours,
         },
     },
     mail,
@@ -26,6 +26,20 @@ use super::keykeeper_offboarding as offboarding;
 
 pub fn routes() -> Vec<Route> {
     routes![ldap_import]
+}
+
+/// Keykeeper: the columns an import's save of a membership writes: its status
+/// when it revokes or restores them, its external ID when that changed
+/// (keykeeper_stale_memberships).
+fn changed_columns(status: bool, external_id: bool) -> Vec<MemberColumn> {
+    let mut columns = Vec::new();
+    if status {
+        columns.push(MemberColumn::Status);
+    }
+    if external_id {
+        columns.push(MemberColumn::ExternalId);
+    }
+    columns
 }
 
 #[derive(Deserialize)]
@@ -77,22 +91,28 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
         if user_data.deleted {
             // If user is marked for deletion and it exists, revoke it
             if let Some(mut member) = Membership::find_by_email_and_org(&user_data.email, &org_id, &conn).await {
-                if member.atype != MembershipType::Owner && member.status > MembershipStatus::Revoked as i32 {
-                    offboarding::before_revoke(&member, offboarding::By::Directory, &conn).await?;
-                }
+                // Keykeeper: only what changes, compared with what this read
+                // (keykeeper_stale_memberships); the client's record of the
+                // revoke once it's saved.
+                let read = MemberRead::of(&member, &conn).await?;
                 let revoked = member.atype != MembershipType::Owner && member.revoke();
                 let ext_modified = member.set_external_id(Some(user_data.external_id.clone()));
                 if revoked || ext_modified {
-                    member.save(&conn).await?;
+                    member.save_from(&read, &changed_columns(revoked, ext_modified), &conn).await?;
+                }
+                if revoked {
+                    offboarding::before_revoke(&member, offboarding::By::Directory, &conn).await?;
                 }
             }
         // If user is part of the organization, restore it
         } else if let Some(mut member) = Membership::find_by_email_and_org(&user_data.email, &org_id, &conn).await {
+            // Keykeeper: as read, for its saves (keykeeper_stale_memberships).
+            let read = MemberRead::of(&member, &conn).await?;
             // Keykeeper: nobody revoked comes back while the plan has ended.
             if ended && member.atype != MembershipType::Owner && member.status < MembershipStatus::Invited as i32 {
                 refused = true;
                 if member.set_external_id(Some(user_data.external_id.clone())) {
-                    member.save(&conn).await?;
+                    member.save_from(&read, &changed_columns(false, true), &conn).await?;
                 }
                 continue;
             }
@@ -108,7 +128,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                 restored = false;
             }
             if restored || ext_modified {
-                member.save(&conn).await?;
+                member.save_from(&read, &changed_columns(restored, ext_modified), &conn).await?;
             }
             if restored {
                 offboarding::after_restore(&member, offboarding::By::Directory, &conn).await?;

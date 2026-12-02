@@ -485,12 +485,18 @@ pub async fn save_user(user: &UserId, collection: &CollectionId, grid: &Grid, co
         .map_res("Error saving a shared folder's permissions")
 }
 
-/// `save_user`'s rows, in one transaction. Upstream's is inserted or replaced
+/// `save_user`'s rows, in one transaction (a savepoint in an edit of a member's
+/// transaction, keykeeper_stale_memberships). Upstream's is inserted or replaced
 /// in one statement, so two saves of a grant nobody had yet, at the same
 /// moment, can't both insert it: the second waits for the first and replaces
 /// it, holding the grant's row from then on, so it replaces our row after the
 /// first has written it.
-fn write_user_grant(conn: &mut DbConnInner, user: &UserId, collection: &CollectionId, grid: &Grid) -> QueryResult<()> {
+pub(super) fn write_user_grant(
+    conn: &mut DbConnInner,
+    user: &UserId,
+    collection: &CollectionId,
+    grid: &Grid,
+) -> QueryResult<()> {
     let (read_only, hide_passwords, manage) = grid.upstream();
     let extra = extra_for(grid);
     conn.transaction(|conn| {

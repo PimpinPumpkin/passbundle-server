@@ -16,9 +16,9 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Cipher, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess, EmergencyAccessId,
-            EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership, MembershipType, OrgPolicy, SignedIn,
-            TwoFactor, User, UserId,
+            Cipher, ContactColumn, ContactRead, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess,
+            EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership, MembershipType,
+            OrgPolicy, SignedIn, TwoFactor, User, UserId,
         },
     },
     mail,
@@ -171,17 +171,22 @@ pub(super) async fn post_emergency_access(
     else {
         err!("Emergency access not valid.")
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = ContactRead::of(&emergency_access);
 
     emergency_access.atype = new_type as i32;
     emergency_access.wait_time_days = data.wait_time_days;
-    // Keykeeper: a new key is saved only if this session hasn't ended since it
-    // signed in; without one, the stored key stays (keykeeper_stale_saves).
+    // Keykeeper: the type and wait time, compared with what this read, so a
+    // request for access made meanwhile stands (keykeeper_stale_memberships).
+    // A new key is saved only if this session hasn't ended since it signed
+    // in; without one, the stored key stays (keykeeper_stale_saves).
+    let mut columns = vec![ContactColumn::Type, ContactColumn::WaitTime];
+    let signed_in = data.key_encrypted.is_some().then(|| SignedIn::of(&headers.user));
     if data.key_encrypted.is_some() {
         emergency_access.key_encrypted = data.key_encrypted;
-        emergency_access.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
-    } else {
-        emergency_access.save(&conn).await?;
+        columns.push(ContactColumn::Key);
     }
+    emergency_access.save_from(&read, &columns, signed_in.as_ref(), &conn).await?;
     Ok(Json(emergency_access.to_json()))
 }
 
@@ -447,6 +452,8 @@ pub(super) async fn confirm_emergency_access(
     else {
         err!("Emergency access not valid.")
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = ContactRead::of(&emergency_access);
 
     if emergency_access.status != EmergencyAccessStatus::Accepted as i32
         || emergency_access.grantor_uuid != confirming_user.uuid
@@ -468,8 +475,11 @@ pub(super) async fn confirm_emergency_access(
         emergency_access.email = None;
 
         // Keykeeper: the grantor's user key, saved only if this session hasn't
-        // ended since it signed in (keykeeper_stale_saves).
-        emergency_access.save_signed_in(&SignedIn::of(&confirming_user), &conn).await?;
+        // ended since it signed in (keykeeper_stale_saves), and only while the
+        // contact is still the one it read: accepted, not removed
+        // (keykeeper_stale_memberships).
+        let columns = [ContactColumn::Status, ContactColumn::Key, ContactColumn::Email];
+        emergency_access.save_from(&read, &columns, Some(&SignedIn::of(&confirming_user)), &conn).await?;
 
         if CONFIG.mail_enabled() {
             mail::send_emergency_access_invite_confirmed(&grantee_user.email, &grantor_user.name).await?;
@@ -503,6 +513,8 @@ pub(super) async fn initiate_emergency_access(
             format!("Emergency access '{emer_id}', not found for user '{}'.", initiating_user.email)
         )
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = ContactRead::of(&emergency_access);
 
     if emergency_access.status != EmergencyAccessStatus::Confirmed as i32 {
         err!(
@@ -527,7 +539,11 @@ pub(super) async fn initiate_emergency_access(
     emergency_access.updated_at = now;
     emergency_access.recovery_initiated_at = Some(now);
     emergency_access.last_notification_at = Some(now);
-    emergency_access.save(&conn).await?;
+    // Keykeeper: only what asking changes, and only while the contact is still
+    // confirmed as this read it: never one the grantor removed meanwhile
+    // (keykeeper_stale_memberships).
+    let columns = [ContactColumn::Status, ContactColumn::AskedAt, ContactColumn::RemindedAt];
+    emergency_access.save_from(&read, &columns, None, &conn).await?;
 
     if CONFIG.mail_enabled() {
         mail::send_emergency_access_recovery_initiated(
@@ -559,6 +575,8 @@ async fn approve_emergency_access(
             format!("Emergency access '{emer_id}', not found for user '{}'.", headers.user.email)
         )
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = ContactRead::of(&emergency_access);
 
     if emergency_access.status != EmergencyAccessStatus::RecoveryInitiated as i32 {
         err!(
@@ -577,7 +595,9 @@ async fn approve_emergency_access(
         };
 
         emergency_access.status = EmergencyAccessStatus::RecoveryApproved as i32;
-        emergency_access.save(&conn).await?;
+        // Keykeeper: only the status, compared with what this read
+        // (keykeeper_stale_memberships).
+        emergency_access.save_from(&read, &[ContactColumn::Status], None, &conn).await?;
 
         if CONFIG.mail_enabled() {
             mail::send_emergency_access_recovery_approved(&grantee_user.email, &grantor_user.name).await?;
@@ -597,6 +617,8 @@ async fn reject_emergency_access(emer_id: EmergencyAccessId, headers: Headers, c
     else {
         err!("Emergency access not valid.")
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = ContactRead::of(&emergency_access);
 
     if emergency_access.status != EmergencyAccessStatus::RecoveryInitiated as i32
         && emergency_access.status != EmergencyAccessStatus::RecoveryApproved as i32
@@ -610,7 +632,9 @@ async fn reject_emergency_access(emer_id: EmergencyAccessId, headers: Headers, c
         };
 
         emergency_access.status = EmergencyAccessStatus::Confirmed as i32;
-        emergency_access.save(&conn).await?;
+        // Keykeeper: only the status, compared with what this read
+        // (keykeeper_stale_memberships).
+        emergency_access.save_from(&read, &[ContactColumn::Status], None, &conn).await?;
 
         if CONFIG.mail_enabled() {
             mail::send_emergency_access_recovery_rejected(&grantee_user.email, &headers.user.name).await?;

@@ -18,11 +18,13 @@ use diesel::prelude::*;
 
 use crate::{
     api::ApiResult,
-    db::{DbConn, keykeeper_schema::revoked_until_accepted, schema::users_organizations},
+    db::{DbConn, DbConnInner, keykeeper_schema::revoked_until_accepted, schema::users_organizations, write_locked},
     error::MapResult,
 };
 
-use super::{Membership, MembershipStatus, OrganizationId, User};
+use super::{
+    MemberColumn, MemberRead, Membership, MembershipStatus, OrganizationId, User, keykeeper_stale_memberships,
+};
 
 /// The statuses that hold a place: invited, accepted, and confirmed.
 const COUNTED: [i32; 3] =
@@ -135,6 +137,76 @@ impl Membership {
             User::update_uuid_revision(&self.user_uuid, conn).await;
         }
         Ok(within)
+    }
+
+    /// `save_within`, for a restore of a membership its request read as
+    /// `read`: in the same transaction as the count, its status alone, only
+    /// if what decides the member's access is still `read`, and `also` with
+    /// it (keykeeper_stale_memberships). The organization's row first, as
+    /// the count always takes it, then the membership's.
+    pub async fn save_within_from(
+        &self,
+        limit: i64,
+        read: &MemberRead,
+        conn: &DbConn,
+        also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
+    ) -> ApiResult<Within> {
+        let counts_after = COUNTED.contains(&self.status);
+        let member = self;
+        let within = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_organization(&member.org_uuid, conn),
+                    |conn| {
+                        let held = held!(conn)?;
+                        let everyone = everyone!(conn, &member.org_uuid, &held)?;
+                        let this_one = users_organizations::table
+                            .filter(users_organizations::uuid.eq(&member.uuid))
+                            .filter(users_organizations::org_uuid.eq(&member.org_uuid))
+                            .filter(holds_a_place!(&held))
+                            .count()
+                            .get_result::<i64>(conn)?;
+                        if counts_after && (everyone - this_one).saturating_add(1) > limit {
+                            return Ok(Within::Full {
+                                has: everyone,
+                            });
+                        }
+                        member.write_from(read, &[MemberColumn::Status], false, conn)?;
+                        also(conn)?;
+                        Ok(Within::Saved)
+                    },
+                )
+            })
+            .await;
+        let within = keykeeper_stale_memberships::answer_saved(within, "Error adding a person to a family")?;
+        if within == Within::Saved {
+            self.after_saved(conn).await?;
+        }
+        Ok(within)
+    }
+}
+
+/// A family's count's lock on PostgreSQL: the organization's row, `FOR
+/// UPDATE`, as `save_within` takes it. On SQLite the transaction holds the
+/// write lock already.
+fn lock_organization(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => {
+            use crate::db::schema::organizations;
+            organizations::table
+                .filter(organizations::uuid.eq(org))
+                .select(organizations::uuid)
+                .for_update()
+                .first::<OrganizationId>(pg)
+                .map(drop)
+        }
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => {
+            let _ = org;
+            Ok(())
+        }
     }
 }
 

@@ -46,9 +46,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            CollectionUser, EventType, Group, GroupId, GroupUser, Invitation, JoinSeal, Membership, MembershipId,
-            MembershipStatus, OrgPolicy, Organization, OrganizationId, RevokedUntilAccepted, ScimGroup, ScimPerson,
-            ScimToken, ScimUser, SealKind, User, invite_hours, looks_like_scim_token, remove_group_member,
+            CollectionUser, EventType, Group, GroupId, GroupUser, Invitation, JoinSeal, MemberColumn, Membership,
+            MembershipId, MembershipStatus, OrgPolicy, Organization, OrganizationId, RevokedUntilAccepted, ScimGroup,
+            ScimPerson, ScimToken, ScimUser, SealKind, User, invite_hours, looks_like_scim_token, remove_group_member,
         },
     },
     mail,
@@ -891,8 +891,11 @@ async fn create_user(caller: &ScimCaller, body: Value, conn: &DbConn) -> ScimRes
     // Microsoft doesn't provision someone who's turned off, but if a client
     // does, they start off.
     if fields.active == Some(false) {
+        // Keykeeper: only the status, of the membership it just added
+        // (keykeeper_stale_memberships).
+        let read = crate::db::models::MemberRead::of(&member, conn).await?;
         member.revoke();
-        member.save(conn).await?;
+        member.save_from(&read, &[MemberColumn::Status], conn).await?;
         scim.turned_off = true;
         log_scim_event(EventType::OrganizationUserRevoked, &member.uuid, org, &caller.ip, conn).await;
     }
@@ -962,6 +965,8 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
         return Err(ScimError::conflict(format!("A user with the userName {} exists", fields.user_name)));
     }
     check_user_name_slot(org, &fields.user_name, Some(&person.member.uuid), conn).await?;
+    // Keykeeper: as this read it, for its save (keykeeper_stale_memberships).
+    let read = crate::db::models::MemberRead::of(&person.member, conn).await?;
     let active_now = person.member.status > MembershipStatus::Revoked as i32;
     let active = fields.active.unwrap_or(active_now);
     // Keykeeper: someone revoked until they accept their role (two-step login
@@ -969,8 +974,12 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
     // they accept it, or when the directory restores them where the role no
     // longer waits for that. Turned off by the directory, they don't.
     let held = RevokedUntilAccepted::is(&person.member.uuid, conn).await;
+    let id = person.member.uuid.clone();
     if held && !active {
-        RevokedUntilAccepted::end(&person.member.uuid, conn).await?;
+        // Keykeeper: only while they're still held as this read them
+        // (keykeeper_stale_memberships): their accepting at the same moment
+        // doesn't leave them on.
+        person.member.save_from_with(&read, &[], None, conn, |c| RevokedUntilAccepted::end_in(&id, c)).await?;
         scim.turned_off = true;
     }
 
@@ -994,14 +1003,22 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
                 if let Err(e) = OrgPolicy::check_user_allowed(&person.member, "restore", conn).await {
                     return Err(ScimError::new(Status::Conflict, None, e.message().to_owned()));
                 }
-                person.member.save(conn).await?;
-                RevokedUntilAccepted::end(&person.member.uuid, conn).await?;
+                // Keykeeper: the status and the end of the hold in one save,
+                // compared with what this read (keykeeper_stale_memberships).
+                person
+                    .member
+                    .save_from_with(&read, &[MemberColumn::Status], None, conn, |c| {
+                        RevokedUntilAccepted::end_in(&id, c)
+                    })
+                    .await?;
                 watch.settle(conn).await?;
                 log_scim_event(EventType::OrganizationUserRestored, &person.member.uuid, org, &caller.ip, conn).await;
             }
         } else {
             person.member.revoke();
-            person.member.save(conn).await?;
+            // Keykeeper: only the status, compared with what this read
+            // (keykeeper_stale_memberships).
+            person.member.save_from(&read, &[MemberColumn::Status], conn).await?;
             scim.turned_off = true;
             log_scim_event(EventType::OrganizationUserRevoked, &person.member.uuid, org, &caller.ip, conn).await;
         }

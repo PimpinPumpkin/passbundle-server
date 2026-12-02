@@ -41,6 +41,7 @@ mod keykeeper_seals;
 mod keykeeper_site_fixes;
 pub mod keykeeper_site_rules;
 pub mod keykeeper_sso;
+mod keykeeper_stale_memberships;
 mod keykeeper_stale_saves;
 pub mod keykeeper_two_step;
 mod keykeeper_user_settings;
@@ -394,16 +395,37 @@ fn api_not_found(request: &rocket::Request<'_>) -> Json<Value> {
 
 async fn accept_org_invite(
     user: &User,
-    mut member: Membership,
+    member: Membership,
     reset_password_key: Option<String>,
     // Keykeeper: a join with the install command emails the client's owners
     // itself (keykeeper_enrollment.rs).
     notify_inviter: bool,
     conn: &DbConn,
 ) -> EmptyResult {
+    accept_org_invite_as(user, member, reset_password_key, notify_inviter, false, conn).await
+}
+
+/// Keykeeper: `accept_org_invite`, for an invitation the caller read
+/// (`added` false), or for a membership it made and hasn't saved (`added`:
+/// a join with the install command of someone nobody invited), which is
+/// added, accepted.
+async fn accept_org_invite_as(
+    user: &User,
+    mut member: Membership,
+    reset_password_key: Option<String>,
+    notify_inviter: bool,
+    added: bool,
+    conn: &DbConn,
+) -> EmptyResult {
     if member.status != MembershipStatus::Invited as i32 {
         err!("User already accepted the invitation");
     }
+    // Keykeeper: as the caller read it, for its save (keykeeper_stale_memberships).
+    let read = if added {
+        None
+    } else {
+        Some(crate::db::models::MemberRead::of(&member, conn).await?)
+    };
 
     // Keykeeper: an MSP's staff never join any organization's account
     // recovery: their account reaches every client they work in. See
@@ -422,12 +444,19 @@ async fn accept_org_invite(
     // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
 
-    // Keykeeper: their user key, for account recovery, is saved only if the
-    // session hasn't ended since it signed in (keykeeper_stale_saves).
-    if enrolls {
-        member.save_signed_in(&crate::db::models::SignedIn::of(user), conn).await?;
-    } else {
-        member.save(conn).await?;
+    // Keykeeper: the status and who invited them, only while it's still the
+    // invitation the caller read, never one removed or revoked meanwhile
+    // (keykeeper_stale_memberships); their user key, for account recovery,
+    // only if the session hasn't ended since it signed in (keykeeper_stale_saves).
+    let signed_in = enrolls.then(|| crate::db::models::SignedIn::of(user));
+    let columns = [
+        crate::db::models::MemberColumn::Status,
+        crate::db::models::MemberColumn::InvitedBy,
+        crate::db::models::MemberColumn::RecoveryKey,
+    ];
+    match &read {
+        Some(read) => member.save_from_with(read, &columns, signed_in.as_ref(), conn, |_| Ok(())).await?,
+        None => member.add_signed_in(signed_in.as_ref(), conn).await?,
     }
     watch.settle(conn).await?;
 

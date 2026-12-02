@@ -739,6 +739,8 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
     else {
         err!("The specified user isn't member of the organization")
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = crate::db::models::MemberRead::of(&member_to_edit, &conn).await?;
 
     let new_type = if let Some(new_type) = MembershipType::from_str(&data.user_type.into_string()) {
         new_type as i32
@@ -756,11 +758,17 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
     // Keykeeper: a new role may bring them under two-step login for admins.
     let watch = crate::api::core::keykeeper_two_step::Watch::user(&member_to_edit.user_uuid, &conn).await?;
     member_to_edit.atype = new_type;
-    // Keykeeper: a new type here ends any custom role, as an edit in the
-    // admin console would.
-    crate::db::models::keykeeper_roles::set(&member_to_edit.uuid, None, &conn).await?;
     // This check is also done at api::organizations::{accept_invite, _confirm_invite, _activate_member, edit_member}, update_membership_type
     OrgPolicy::check_user_allowed(&member_to_edit, "modify", &conn).await?;
+
+    // Keykeeper: a new type here ends any custom role, as an edit in the
+    // admin console would: both in one save, compared with what this read
+    // (keykeeper_stale_memberships), and logged once it's saved.
+    let edit = crate::db::models::MemberEdit {
+        role: crate::db::models::RoleChange::Set(None),
+        ..Default::default()
+    };
+    member_to_edit.save_edit(&read, &[crate::db::models::MemberColumn::Type], &edit, &conn).await?;
 
     log_event(
         EventType::OrganizationUserUpdated,
@@ -773,7 +781,6 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
     )
     .await;
 
-    member_to_edit.save(&conn).await?;
     watch.settle(&conn).await
 }
 

@@ -34,10 +34,7 @@ use crate::{
     util::get_uuid,
 };
 
-use super::{
-    Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, MemberHealth, Membership, MembershipStatus,
-    Send, User, UserId,
-};
+use super::{Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, Membership, Send, User, UserId};
 
 /// An account changed between a request's read and its save.
 pub const ACCOUNT_CHANGED: &str =
@@ -412,6 +409,10 @@ macro_rules! lock_row {
     }};
 }
 
+// Keykeeper: and for the saves of memberships and legacy contacts
+// (keykeeper_stale_memberships).
+pub(super) use lock_row;
+
 /// Writes a whole row as its upstream upsert does: replaced if it's there,
 /// added if it isn't. The caller holds its lock.
 macro_rules! upsert {
@@ -517,7 +518,10 @@ impl Send {
 impl EmergencyAccess {
     /// Upstream's save, except that a legacy contact already saved keeps its
     /// stored key (the grantor's user key, encrypted to the contact). Only
-    /// the grantor's session (`save_signed_in`) and a key change change it.
+    /// the grantor's session (`save_from` with `SignedIn`) and a key change
+    /// change it. The server's own saves of a legacy contact that's there use
+    /// `save_from` (keykeeper_stale_memberships), which writes only what they
+    /// change.
     pub(super) async fn save_keeping_key(&mut self, conn: &DbConn) -> EmptyResult {
         let contact = &mut *self;
         write_signed_in(
@@ -544,42 +548,16 @@ impl EmergencyAccess {
         )
         .await
     }
-
-    /// A legacy contact's key from the grantor's session (confirming them,
-    /// or a change the web vault sends with one): saved only if the session
-    /// hasn't ended since it signed in.
-    pub async fn save_signed_in(&mut self, signed_in: &SignedIn, conn: &DbConn) -> EmptyResult {
-        self.updated_at = Utc::now().naive_utc();
-        let contact = &*self;
-        write_signed_in(
-            Some(signed_in),
-            conn,
-            "Error saving emergency access",
-            |_| Ok(()),
-            |conn| {
-                let exists = lock_row!(
-                    conn,
-                    emergency_access,
-                    emergency_access::uuid,
-                    &contact.uuid,
-                    emergency_access::uuid,
-                    String
-                )?
-                .is_some();
-                upsert!(conn, emergency_access, emergency_access::uuid, contact, exists)
-            },
-        )
-        .await?;
-        User::update_uuid_revision(&self.grantor_uuid, conn).await;
-        Ok(())
-    }
 }
 
 impl Membership {
     /// Upstream's save, except that a membership already saved keeps its
     /// stored recovery key (the member's user key, encrypted to the
-    /// organization). Only the member's session (`save_signed_in`), a
-    /// withdrawal (`forget_recovery_key`), and a key change change it.
+    /// organization). Only the member's session (`save_signed_in`, and
+    /// `save_from_with` with `SignedIn`), a withdrawal (`forget_recovery_key`),
+    /// and a key change change it. The server's own saves of a membership
+    /// that's there use `save_from` (keykeeper_stale_memberships), which writes
+    /// only what they change.
     pub(super) async fn save_keeping_recovery_key(&self, conn: &DbConn) -> EmptyResult {
         let member = self;
         write_signed_in(
@@ -609,38 +587,6 @@ impl Membership {
             },
         )
         .await
-    }
-
-    /// The member's own enrollment in account recovery, or a withdrawal from
-    /// it, from their session, with the rest of the membership as `save`
-    /// writes it: saved only if the session hasn't ended since it signed in.
-    pub async fn save_signed_in(&self, signed_in: &SignedIn, conn: &DbConn) -> EmptyResult {
-        let member = self;
-        write_signed_in(
-            Some(signed_in),
-            conn,
-            "Error adding user to organization",
-            |_| Ok(()),
-            |conn| {
-                let exists = lock_row!(
-                    conn,
-                    users_organizations,
-                    users_organizations::uuid,
-                    &member.uuid,
-                    users_organizations::uuid,
-                    String
-                )?
-                .is_some();
-                upsert!(conn, users_organizations, users_organizations::uuid, member, exists)
-            },
-        )
-        .await?;
-        User::update_uuid_revision(&self.user_uuid, conn).await;
-        // As `save` does after it.
-        if self.status <= MembershipStatus::Revoked as i32 {
-            MemberHealth::forget_unless_seen(&self.user_uuid, conn).await?;
-        }
-        Ok(())
     }
 
     /// Ends this member's enrollment in account recovery: only that column.
