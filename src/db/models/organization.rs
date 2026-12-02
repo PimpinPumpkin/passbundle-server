@@ -771,6 +771,9 @@ impl Membership {
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         User::update_uuid_revision(&self.user_uuid, conn).await;
+        // Keykeeper: the membership's row before its shared folders and
+        // groups, as a save of it takes them (keykeeper_stale_memberships).
+        self.lock_for_removal(conn).await?;
 
         CollectionUser::delete_all_by_user_and_org(&self.user_uuid, &self.org_uuid, conn).await?;
         GroupUser::delete_all_by_member(&self.uuid, conn).await?;

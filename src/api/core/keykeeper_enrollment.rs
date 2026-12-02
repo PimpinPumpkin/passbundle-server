@@ -542,6 +542,7 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
         // features), with a command made before it was one.
         super::keykeeper_plan_limits::refuse_company_feature(&org.uuid, &conn).await?;
     }
+    let invited = existing.is_some();
     let member = match existing {
         // Already in: nothing to do.
         Some(member) if member.status >= MembershipStatus::Accepted as i32 => return Ok(joined(member.status)),
@@ -596,7 +597,10 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
 
     let member_id = member.uuid.clone();
     let invited_by = member.invited_by_email.clone();
-    super::accept_org_invite(&headers.user, member, reset_password_key, false, &conn).await?;
+    // Keykeeper: someone nobody invited is added, accepted; an invitation is
+    // saved only while it's still the one this read (keykeeper_stale_memberships).
+    let added = !invited;
+    super::accept_org_invite_as(&headers.user, member, reset_password_key, false, added, &conn).await?;
 
     // Keykeeper: only while the organization still has its Everyone: one it
     // deleted is skipped, rather than failing the join after it's accepted.

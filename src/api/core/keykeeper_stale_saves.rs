@@ -1356,9 +1356,12 @@ mod checks {
                             EmergencyAccess::find_by_uuid_and_grantor_uuid(&kit.waiting.uuid, &kit.mia.uuid, conn)
                                 .await
                                 .unwrap();
+                        let read = crate::db::models::ContactRead::of(&contact);
                         contact.status = EmergencyAccessStatus::Confirmed as i32;
                         contact.key_encrypted = Some("stale:legacy".to_owned());
-                        answer(contact.save_signed_in(signed_in, conn).await)
+                        // As confirming it saves it (emergency_access.rs).
+                        let columns = [crate::db::models::ContactColumn::Status, crate::db::models::ContactColumn::Key];
+                        answer(contact.save_from(&read, &columns, Some(signed_in), conn).await)
                     })
                 }),
                 ("an enrollment", |kit, signed_in, conn| {

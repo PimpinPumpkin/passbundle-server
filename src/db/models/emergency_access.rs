@@ -388,10 +388,15 @@ impl EmergencyAccess {
             err!("Emergency contact already accepted.");
         }
 
+        // Keykeeper: only what accepting changes, and only while the invitation
+        // is still the one its caller read, never one the grantor removed
+        // meanwhile (keykeeper_stale_memberships).
+        let read = super::ContactRead::of(self);
         self.status = EmergencyAccessStatus::Accepted as i32;
         self.grantee_uuid = Some(grantee_uuid.clone());
         self.email = None;
-        self.save(conn).await
+        let columns = [super::ContactColumn::Status, super::ContactColumn::Grantee, super::ContactColumn::Email];
+        self.save_from(&read, &columns, None, conn).await
     }
 }
 

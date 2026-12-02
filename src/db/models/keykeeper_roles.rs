@@ -369,15 +369,19 @@ pub async fn find(member_id: &MembershipId, conn: &DbConn) -> Option<CustomPermi
 
 /// Gives a membership a custom role, or takes it away with None.
 pub async fn set(member_id: &MembershipId, role: Option<&CustomPermissions>, conn: &DbConn) -> EmptyResult {
-    let id = member_id.clone();
-    let deleted: EmptyResult = conn
-        .run(move |conn| {
-            diesel::delete(membership_permissions::table.filter(membership_permissions::membership_uuid.eq(id)))
-                .execute(conn)
-                .map_res("Error removing a custom role")
-        })
-        .await;
-    deleted?;
+    let (id, role) = (member_id.clone(), role.cloned());
+    conn.run(move |conn| write(&id, role.as_ref(), conn)).await.map_res("Error saving a custom role")
+}
+
+/// `set`, in a transaction the caller holds (an edit of a member,
+/// keykeeper_stale_memberships): the role's row replaced, or gone.
+pub(super) fn write(
+    member_id: &MembershipId,
+    role: Option<&CustomPermissions>,
+    conn: &mut crate::db::DbConnInner,
+) -> QueryResult<()> {
+    diesel::delete(membership_permissions::table.filter(membership_permissions::membership_uuid.eq(member_id)))
+        .execute(conn)?;
     let Some(role) = role else {
         return Ok(());
     };
@@ -385,13 +389,7 @@ pub async fn set(member_id: &MembershipId, role: Option<&CustomPermissions>, con
         membership_uuid: member_id.clone(),
         permissions: serde_json::to_string(role).unwrap_or_default(),
     };
-    conn.run(move |conn| {
-        diesel::insert_into(membership_permissions::table)
-            .values(&row)
-            .execute(conn)
-            .map_res("Error saving a custom role")
-    })
-    .await
+    diesel::insert_into(membership_permissions::table).values(&row).execute(conn).map(drop)
 }
 
 /// For the admin guard: the custom role that admits this member to this

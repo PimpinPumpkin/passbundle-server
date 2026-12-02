@@ -19,10 +19,10 @@ use crate::{
         DbConn,
         models::{
             Cipher, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId, CollectionUser, Credentials,
-            Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser, Invitation, Membership, MembershipId,
-            MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey,
-            OrganizationId, SignedIn, TwoFactor, TwoFactorType, User, UserId, exempt_from_member_policies,
-            invite_hours,
+            Device, EventType, FillAssistPolicyData, GrantsRemoved, Group, GroupId, GroupUser, Invitation,
+            MemberColumn, MemberEdit, MemberRead, Membership, MembershipId, MembershipStatus, MembershipType,
+            OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, RevokedUntilAccepted,
+            RoleChange, SignedIn, TwoFactor, TwoFactorType, User, UserId, exempt_from_member_policies, invite_hours,
             keykeeper_folder_permissions::{self as folder_permissions, Access, Extras, Grid},
             keykeeper_roles::{self, FolderAccess, GroupState, Reach},
         },
@@ -1589,6 +1589,8 @@ async fn reinvite_member_impl(
     let Some(member) = Membership::find_by_uuid_and_org(member_id, org_id, conn).await else {
         err!("The user hasn't been invited to the organization.")
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = MemberRead::of(&member, conn).await?;
 
     if member.status != MembershipStatus::Invited as i32 {
         err!("The user is already accepted or confirmed to the organization")
@@ -1632,7 +1634,9 @@ async fn reinvite_member_impl(
         let watch = super::keykeeper_two_step::Watch::user(&user.uuid, conn).await?;
         let mut member = member;
         member.status = MembershipStatus::Accepted as i32;
-        member.save(conn).await?;
+        // Keykeeper: only the status, and only if it's still the invitation
+        // it read (keykeeper_stale_memberships).
+        member.save_from(&read, &[MemberColumn::Status], conn).await?;
         // Keykeeper: joined at once without email, so not by them.
         super::keykeeper_two_step::accepted_without_them(vec![member.uuid.clone()], conn).await?;
         watch.settle(conn).await?;
@@ -1826,6 +1830,8 @@ async fn confirm_invite_marked(
     let Some(mut member_to_confirm) = Membership::find_by_uuid_and_org(member_id, org_id, conn).await else {
         err!("The specified user isn't a member of the organization")
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = MemberRead::of(&member_to_confirm, conn).await?;
     // Keykeeper: a custom role only confirms regular members.
     keykeeper_roles::ensure_regular_target(
         headers.custom_permissions.as_ref(),
@@ -1852,6 +1858,12 @@ async fn confirm_invite_marked(
     // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
 
+    // Keykeeper: the status and the organization's key, only while they're
+    // still accepted as this read them: never for someone revoked or removed
+    // meanwhile (keykeeper_stale_memberships). Logged, and emailed, once
+    // it's saved.
+    member_to_confirm.save_from(&read, &[MemberColumn::Status, MemberColumn::OrgKey], conn).await?;
+
     log_event(
         EventType::OrganizationUserConfirmed,
         &member_to_confirm.uuid,
@@ -1877,52 +1889,38 @@ async fn confirm_invite_marked(
         mail::send_invite_confirmed(&address, &org_name).await?;
     }
 
-    let save_result = member_to_confirm.save(conn).await;
-
     // Keykeeper: the seals that vouched for them are used up (DESIGN.md,
     // "Joins a hacked server can't forge").
-    if save_result.is_ok()
-        && let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await
-    {
+    if let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await {
         crate::db::models::JoinSeal::used_up(org_id, &user.email, conn).await?;
     }
 
     // Keykeeper: a client's own members get its Templates collection,
     // read-only, once they're in. Every way in ends here.
-    if save_result.is_ok()
-        && let Some(client) = crate::db::models::MspClient::find_by_org(org_id, conn).await
-    {
+    if let Some(client) = crate::db::models::MspClient::find_by_org(org_id, conn).await {
         super::keykeeper_msp_templates::give_templates(&member_to_confirm, &client, conn).await?;
     }
     // Keykeeper: and everyone who joins as a member gets its Everyone
     // collection, invited by email or any other way (keykeeper_everyone.rs).
-    if save_result.is_ok() {
-        super::keykeeper_everyone::give_everyone(&member_to_confirm, conn).await?;
-    }
+    super::keykeeper_everyone::give_everyone(&member_to_confirm, conn).await?;
     // Keykeeper: an approval settles an earlier removal, and the invitation's
     // seal has done its work (keykeeper_offboarding.rs).
-    if save_result.is_ok() {
-        super::keykeeper_offboarding::after_confirm(&member_to_confirm, conn).await?;
-    }
+    super::keykeeper_offboarding::after_confirm(&member_to_confirm, conn).await?;
 
     if let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await {
         nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
     }
 
     // Keykeeper: confirmations in an MSP's clients go in the MSP's audit log.
-    if save_result.is_ok() {
-        super::keykeeper_msp::record_member_confirmed(
-            org_id,
-            &member_to_confirm.user_uuid,
-            &headers.user,
-            headers.ip.ip.to_string(),
-            automatic,
-            conn,
-        )
-        .await?;
-    }
-
-    save_result
+    super::keykeeper_msp::record_member_confirmed(
+        org_id,
+        &member_to_confirm.user_uuid,
+        &headers.user,
+        headers.ip.ip.to_string(),
+        automatic,
+        conn,
+    )
+    .await
 }
 
 // Keykeeper: a custom role that views event logs reads this too, so the event
@@ -1976,7 +1974,7 @@ async fn get_user(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EditUserData {
+pub(super) struct EditUserData {
     r#type: NumberOrString,
     collections: Option<Vec<CollectionData>>,
     groups: Option<Vec<GroupId>>,
@@ -1985,7 +1983,7 @@ struct EditUserData {
 }
 
 #[put("/organizations/<org_id>/users/<member_id>", data = "<data>", rank = 1)]
-async fn edit_member(
+pub(super) async fn edit_member(
     org_id: OrganizationId,
     member_id: MembershipId,
     data: Json<EditUserData>,
@@ -2035,6 +2033,8 @@ async fn edit_member(
     let Some(mut member_to_edit) = Membership::find_by_uuid_and_org(&member_id, &org_id, &conn).await else {
         err!("The specified user isn't member of the organization")
     };
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = MemberRead::of(&member_to_edit, &conn).await?;
     // Keykeeper: a custom role only edits regular members, and only into regular members.
     keykeeper_roles::ensure_regular_target(
         headers.custom_permissions.as_ref(),
@@ -2115,41 +2115,59 @@ async fn edit_member(
     // We need to perform the check after changing the type since `admin` is exempt.
     OrgPolicy::check_user_allowed(&member_to_edit, "modify", &conn).await?;
 
+    // Keykeeper: every shared folder and group checked first, with upstream's
+    // messages, and then all of the edit saved in one transaction with the
+    // membership, compared with what this read (keykeeper_stale_memberships).
+    // Upstream deleted the member's shared folders first and refused at a
+    // folder or group that isn't the organization's, after some were saved.
+    let mut edit = MemberEdit::default();
+
     // Delete all the odd collections
     // Keykeeper: a custom role only the ones it reaches.
-    for c in CollectionUser::find_by_organization_and_user_uuid(&org_id, &member_to_edit.user_uuid, &conn).await {
-        if reach.as_ref().is_none_or(|r| r.contains(&c.collection_uuid)) {
-            c.delete(&conn).await?;
-        }
-    }
+    let removed = match &reach {
+        None => GrantsRemoved::All,
+        Some(reach) => GrantsRemoved::Within(
+            Collection::find_by_organization(&org_id, &conn)
+                .await
+                .into_iter()
+                .map(|c| c.uuid)
+                .filter(|c| reach.contains(c))
+                .collect(),
+        ),
+    };
 
     // If no accessAll, add the collections received
     // Keykeeper: each grant with its grid, checked before anything changed.
+    let mut grants = Vec::new();
     if !access_all {
         for col in data.collections.iter().flatten() {
             match Collection::find_by_uuid_and_org(&col.id, &org_id, &conn).await {
                 None => err!("Collection not found in Organization"),
                 Some(collection) => {
                     let grid = col.grid_over(stored.user(&member_to_edit.user_uuid, &collection.uuid))?;
-                    folder_permissions::save_user(&member_to_edit.user_uuid, &collection.uuid, &grid, &conn).await?;
+                    grants.push((collection.uuid, grid));
                 }
             }
         }
     }
+    edit.grants = Some((removed, grants));
 
     // Keykeeper: for a custom role, groups change only as checked above (none
     // at all without manage groups).
     if reach.is_none() || headers.custom_permissions.as_ref().is_some_and(|r| r.manage_groups) {
-        GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
-
+        let mut groups = Vec::new();
         for group_id in data.groups.iter().flatten() {
             if Group::find_by_uuid_and_org(group_id, &org_id, &conn).await.is_none() {
                 err!("Group not found in Organization")
             }
-            let mut group_entry = GroupUser::new(group_id.clone(), member_to_edit.uuid.clone());
-            group_entry.save(&conn).await?;
+            groups.push(group_id.clone());
         }
+        edit.groups = Some(groups);
     }
+
+    // Keykeeper: keep the custom role in step with the edit.
+    edit.role = RoleChange::Set(custom_role);
+    member_to_edit.save_edit(&read, &[MemberColumn::Type, MemberColumn::AllItems], &edit, &conn).await?;
 
     log_event(
         EventType::OrganizationUserUpdated,
@@ -2162,9 +2180,6 @@ async fn edit_member(
     )
     .await;
 
-    // Keykeeper: keep the custom role in step with the edit.
-    keykeeper_roles::set(&member_to_edit.uuid, custom_role.as_ref(), &conn).await?;
-    member_to_edit.save(&conn).await?;
     watch.settle(&conn).await
 }
 
@@ -2838,6 +2853,13 @@ pub(super) async fn set_policy(
                 && member.status != MembershipStatus::Invited as i32
                 && Membership::count_accepted_and_confirmed_by_user(&member.user_uuid, &member.org_uuid, conn).await > 0
             {
+                // Keykeeper: only the status, compared with what this read
+                // (keykeeper_stale_memberships); emailed and logged once it's
+                // saved.
+                let read = MemberRead::of(&member, conn).await?;
+                member.revoke();
+                member.save_from(&read, &[MemberColumn::Status], conn).await?;
+
                 if CONFIG.mail_enabled() {
                     let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
                     let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
@@ -2855,9 +2877,6 @@ pub(super) async fn set_policy(
                     conn,
                 )
                 .await;
-
-                member.revoke();
-                member.save(conn).await?;
             }
         }
     }
@@ -2999,7 +3018,7 @@ async fn bulk_revoke_members(
     })))
 }
 
-async fn revoke_member_impl(
+pub(super) async fn revoke_member_impl(
     org_id: &OrganizationId,
     member_id: &MembershipId,
     headers: &AdminHeaders,
@@ -3013,8 +3032,13 @@ async fn revoke_member_impl(
     // come back by accepting it; an owner's or admin's revoke makes it an
     // ordinary one, with the same checks, so accepting no longer restores them.
     let found = Membership::find_by_uuid_and_org(member_id, org_id, conn).await;
+    // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+    let read = match &found {
+        Some(member) => Some(MemberRead::of(member, conn).await?),
+        None => None,
+    };
     let held = match &found {
-        Some(member) => crate::db::models::RevokedUntilAccepted::is(&member.uuid, conn).await,
+        Some(member) => RevokedUntilAccepted::is(&member.uuid, conn).await,
         None => false,
     };
     match found {
@@ -3044,19 +3068,27 @@ async fn revoke_member_impl(
             // Keykeeper: an MSP's people don't revoke the client's own owners,
             // and a revoke of the MSP's people holds (keykeeper_offboarding.rs).
             super::keykeeper_offboarding::protect_own_owner(&member, &headers.user, "revoke", conn).await?;
+
+            // Never one its person undoes by accepting their role.
+            // Keykeeper: the hold ends with the status, in one save compared
+            // with what this read (keykeeper_stale_memberships), so neither
+            // an older copy nor their accepting at the same moment undoes it.
+            let columns: &[MemberColumn] = if already_revoked {
+                &[]
+            } else {
+                member.revoke();
+                &[MemberColumn::Status]
+            };
+            let id = member.uuid.clone();
+            let read = read.as_ref().expect("read with the membership");
+            member.save_from_with(read, columns, None, conn, |c| RevokedUntilAccepted::end_in(&id, c)).await?;
+            // Keykeeper: once it's saved, so a refused revoke records nothing.
             super::keykeeper_offboarding::before_revoke(
                 &member,
                 super::keykeeper_offboarding::By::Member(&headers.user),
                 conn,
             )
             .await?;
-
-            // Never one its person undoes by accepting their role.
-            crate::db::models::RevokedUntilAccepted::end(&member.uuid, conn).await?;
-            if !already_revoked {
-                member.revoke();
-                member.save(conn).await?;
-            }
             // Keykeeper: provisioning can't turn them back on (DESIGN.md,
             // "Provisioning from Entra ID").
             crate::db::models::ScimUser::admin_decided(&member.uuid, conn).await?;
@@ -3138,7 +3170,7 @@ async fn bulk_restore_members(
     })))
 }
 
-async fn restore_member_impl(
+pub(super) async fn restore_member_impl(
     org_id: &OrganizationId,
     member_id: &MembershipId,
     headers: &AdminHeaders,
@@ -3152,6 +3184,8 @@ async fn restore_member_impl(
     super::keykeeper_plan_limits::refuse_if_ended(org_id, conn).await?;
     match Membership::find_by_uuid_and_org(member_id, org_id, conn).await {
         Some(mut member) if member.status < MembershipStatus::Accepted as i32 => {
+            // Keykeeper: as read, for its save (keykeeper_stale_memberships).
+            let read = MemberRead::of(&member, conn).await?;
             if member.user_uuid == headers.user.uuid {
                 err!("You cannot restore yourself")
             }
@@ -3172,7 +3206,7 @@ async fn restore_member_impl(
             super::keykeeper_offboarding::check_restore(&member, by, conn).await?;
             // Keykeeper: a family has room for so many people. Someone whose
             // restore already waits for them holds their place.
-            let held = crate::db::models::RevokedUntilAccepted::is(&member.uuid, conn).await;
+            let held = RevokedUntilAccepted::is(&member.uuid, conn).await;
             super::keykeeper_plan_limits::refuse_if_family_full(org_id, i64::from(!held), conn).await?;
             // Keykeeper: a role its person never accepted, where it requires
             // two-step login, comes back only when they accept it.
@@ -3184,9 +3218,14 @@ async fn restore_member_impl(
             // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
             // This check need to be done after restoring to work with the correct status
             OrgPolicy::check_user_allowed(&member, "restore", conn).await?;
-            // Keykeeper: counted again as they're written, for a family.
-            super::keykeeper_plan_limits::save_counted(&member, conn).await?;
-            crate::db::models::RevokedUntilAccepted::end(&member.uuid, conn).await?;
+            // Keykeeper: counted again as they're written, for a family, and
+            // the hold ends with the status, in one save compared with what
+            // this read (keykeeper_stale_memberships).
+            let id = member.uuid.clone();
+            super::keykeeper_plan_limits::save_counted_from(&member, &read, conn, |c| {
+                RevokedUntilAccepted::end_in(&id, c)
+            })
+            .await?;
             super::keykeeper_offboarding::after_restore(&member, by, conn).await?;
             watch.settle(conn).await?;
             // Keykeeper: so a later revoke here stays one provisioning can't undo.

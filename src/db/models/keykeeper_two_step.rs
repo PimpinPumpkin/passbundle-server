@@ -236,18 +236,20 @@ impl RevokedUntilAccepted {
     /// Records that this membership is revoked until its person accepts it.
     pub async fn hold(id: &MembershipId, conn: &DbConn) -> EmptyResult {
         let id = id.clone();
-        conn.run(move |conn| {
-            diesel::delete(revoked_until_accepted::table.filter(revoked_until_accepted::membership_uuid.eq(&id)))
-                .execute(conn)
-                .map_res("Error recording a membership revoked until it's accepted")
-                .map(|_: usize| ())?;
-            diesel::insert_into(revoked_until_accepted::table)
-                .values(revoked_until_accepted::membership_uuid.eq(&id))
-                .execute(conn)
-                .map_res("Error recording a membership revoked until it's accepted")
-                .map(|_: usize| ())
-        })
-        .await
+        conn.run(move |conn| Self::hold_in(&id, conn))
+            .await
+            .map_res("Error recording a membership revoked until it's accepted")
+    }
+
+    /// `hold`, in a transaction the caller holds (a save of the membership,
+    /// keykeeper_stale_memberships).
+    pub fn hold_in(id: &MembershipId, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+        diesel::delete(revoked_until_accepted::table.filter(revoked_until_accepted::membership_uuid.eq(id)))
+            .execute(conn)?;
+        diesel::insert_into(revoked_until_accepted::table)
+            .values(revoked_until_accepted::membership_uuid.eq(id))
+            .execute(conn)
+            .map(drop)
     }
 
     /// Whether this membership is revoked until its person accepts it.
@@ -266,13 +268,15 @@ impl RevokedUntilAccepted {
     /// The hold is over: accepted, restored, or turned off by the directory.
     pub async fn end(id: &MembershipId, conn: &DbConn) -> EmptyResult {
         let id = id.clone();
-        conn.run(move |conn| {
-            diesel::delete(revoked_until_accepted::table.filter(revoked_until_accepted::membership_uuid.eq(id)))
-                .execute(conn)
-                .map_res("Error ending a membership's hold")
-                .map(|_: usize| ())
-        })
-        .await
+        conn.run(move |conn| Self::end_in(&id, conn)).await.map_res("Error ending a membership's hold")
+    }
+
+    /// `end`, in a transaction the caller holds (a save of the membership,
+    /// keykeeper_stale_memberships).
+    pub fn end_in(id: &MembershipId, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+        diesel::delete(revoked_until_accepted::table.filter(revoked_until_accepted::membership_uuid.eq(id)))
+            .execute(conn)
+            .map(drop)
     }
 }
 

@@ -146,13 +146,16 @@ pub async fn enforce_2fa_policy(
         // client is never left without one; they can't be confirmed again
         // until they turn two-step login back on.
         if !exempt_from_two_step_policy(&member, conn).await && member.atype != MembershipType::Owner as i32 {
+            // Keykeeper: only the status, compared with what this read
+            // (keykeeper_stale_memberships), and emailed once it's saved.
+            let read = crate::db::models::MemberRead::of(&member, conn).await?;
+            let mut member = member;
+            member.revoke();
+            member.save_from(&read, &[crate::db::models::MemberColumn::Status], conn).await?;
             if CONFIG.mail_enabled() {
                 let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
                 mail::send_2fa_removed_from_org(&user.email, &org.name).await?;
             }
-            let mut member = member;
-            member.revoke();
-            member.save(conn).await?;
 
             log_event(
                 EventType::OrganizationUserRevokedTwoFactorNonCompliance,
@@ -185,13 +188,16 @@ pub async fn enforce_2fa_policy_for_org(
             && member.atype != MembershipType::Owner as i32
             && TwoFactor::find_by_user(&member.user_uuid, conn).await.is_empty()
         {
+            // Keykeeper: only the status, compared with what this read
+            // (keykeeper_stale_memberships), and emailed once it's saved.
+            let read = crate::db::models::MemberRead::of(&member, conn).await?;
+            let mut member = member;
+            member.revoke();
+            member.save_from(&read, &[crate::db::models::MemberColumn::Status], conn).await?;
             if CONFIG.mail_enabled() {
                 let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
                 mail::send_2fa_removed_from_org(&user.email, &org.name).await?;
             }
-            let mut member = member;
-            member.revoke();
-            member.save(conn).await?;
 
             log_event(
                 EventType::OrganizationUserRevokedTwoFactorNonCompliance,

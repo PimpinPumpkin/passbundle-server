@@ -27,14 +27,16 @@
 
 use chrono::{NaiveDateTime, Utc};
 
+use diesel::QueryResult;
+
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult},
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         models::{
-            Attachment, Cipher, FamilyWithin, Membership, MspId, Organization, OrganizationId, PersonGets, PlanOwner,
-            PlanState, Terms, UserId, plan_at, what_a_person_gets,
+            Attachment, Cipher, FamilyWithin, MemberColumn, MemberRead, Membership, MspId, Organization,
+            OrganizationId, PersonGets, PlanOwner, PlanState, Terms, UserId, plan_at, what_a_person_gets,
         },
     },
 };
@@ -324,6 +326,26 @@ pub async fn save_counted(member: &Membership, conn: &DbConn) -> EmptyResult {
         return member.save(conn).await;
     };
     match member.save_within(limit, conn).await? {
+        FamilyWithin::Saved => Ok(()),
+        FamilyWithin::Full {
+            has,
+        } => err!(family_full(limit, has)),
+    }
+}
+
+/// `save_counted`, for a restore of a membership its request read as `read`:
+/// its status alone, only if what decides the member's access is still
+/// `read`, with `also` in the same transaction (keykeeper_stale_memberships).
+pub async fn save_counted_from(
+    member: &Membership,
+    read: &MemberRead,
+    conn: &DbConn,
+    also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
+) -> EmptyResult {
+    let Some(limit) = people_limit(&member.org_uuid, conn).await? else {
+        return member.save_from_with(read, &[MemberColumn::Status], None, conn, also).await;
+    };
+    match member.save_within_from(limit, read, conn, also).await? {
         FamilyWithin::Saved => Ok(()),
         FamilyWithin::Full {
             has,
