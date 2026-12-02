@@ -16,7 +16,6 @@ use crate::{
     api::{self, ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType, core::log_event},
     auth::ClientVersion,
     auth::{Headers, OrgIdGuard, OwnerHeaders},
-    config::PathType,
     crypto,
     db::{
         DbConn, DbPool,
@@ -29,7 +28,7 @@ use crate::{
             save_deleted_at,
         },
     },
-    util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
+    util::{NumberOrString, deser_opt_nonempty_str},
 };
 
 use super::{
@@ -1675,7 +1674,10 @@ pub(super) async fn post_attachment_v2(
     // Keykeeper: a personal item's file is under its owner's key, so it's saved only if this session hasn't ended
     // since it signed in (keykeeper_stale_saves).
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
-    attachment.save_signed_in(signed_in.as_ref(), &conn).await?;
+    // Keykeeper: saved with a note that it waits for its file, so a refused
+    // or failed upload deletes it, and the daily job deletes it if the file
+    // never comes (keykeeper_attachment_uploads).
+    attachment.save_unfinished(&headers.user.uuid, signed_in.as_ref(), &conn).await?;
     notify_attachment_created(&cipher, &headers, &conn, &nt).await;
 
     let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
@@ -1694,9 +1696,9 @@ pub(super) async fn post_attachment_v2(
 }
 
 #[derive(FromForm)]
-struct UploadData<'f> {
-    key: Option<String>,
-    data: TempFile<'f>,
+pub(super) struct UploadData<'f> {
+    pub(super) key: Option<String>,
+    pub(super) data: TempFile<'f>,
 }
 
 /// Saves the data content of an attachment to a file. This is common code
@@ -1708,7 +1710,7 @@ struct UploadData<'f> {
 /// When used with the v2 API, post_attachment_v2() has already created the
 /// database record, which is passed in as `attachment`.
 async fn save_attachment(
-    mut attachment: Option<Attachment>,
+    attachment: Option<Attachment>,
     cipher_id: CipherId,
     data: Form<UploadData<'_>>,
     headers: &Headers,
@@ -1717,6 +1719,64 @@ async fn save_attachment(
 ) -> Result<(Cipher, DbConn), crate::error::Error> {
     let data = data.into_inner();
 
+    // Keykeeper: the v2 API's file, whose row waits for it: any refusal or
+    // failure from here deletes the row, with whatever of the file was
+    // written (keykeeper_attachment_uploads). post_attachment_v2() already
+    // notified the clients when it created the record.
+    if let Some(attachment) = attachment {
+        let cipher =
+            super::keykeeper_attachment_uploads::upload(attachment, &cipher_id, data, headers, &conn, &nt).await?;
+        return Ok((cipher, conn));
+    }
+
+    // Legacy API
+    let (cipher, size) = check_upload(None, 0, &cipher_id, &data, headers, &conn).await?;
+
+    // SAFETY: This value is only stored in the database and is not used to access the file system.
+    // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
+    // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
+    let encrypted_filename = data.data.raw_name().map(|s| s.dangerous_unsafe_unsanitized_raw().to_string());
+
+    if encrypted_filename.is_none() {
+        err!("No filename provided")
+    }
+    if data.key.is_none() {
+        err!("No attachment key provided")
+    }
+    let attachment = Attachment::new(
+        crypto::generate_attachment_id(),
+        cipher_id.clone(),
+        encrypted_filename.unwrap(),
+        size,
+        data.key,
+    );
+    // Keykeeper: the file first, then its row, which a personal item's
+    // owner's session saves only if it hasn't ended since it signed in
+    // (keykeeper_stale_saves). A row that can't be saved takes the file with
+    // it (keykeeper_attachment_uploads).
+    let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
+    super::keykeeper_attachment_uploads::write_then_save(&attachment, data.data, signed_in.as_ref(), &conn).await?;
+
+    notify_attachment_created(&cipher, headers, &conn, &nt).await;
+
+    Ok((cipher, conn))
+}
+
+/// Keykeeper: the checks of an upload, legacy or v2 (and of the old way to
+/// move a file into an organization), in upstream's order: the file's size,
+/// the item, write access, the owner's plan where plans are enforced, the
+/// server's storage limits, and for a v2 file, its size against the one its
+/// row was asked for, saved if it differs within the leeway. `credit` is
+/// room the upload has already: a v2 file's row, which counts as used, or
+/// the file it replaces. Answers the item and the file's size.
+pub(super) async fn check_upload(
+    attachment: Option<&mut Attachment>,
+    credit: i64,
+    cipher_id: &CipherId,
+    data: &UploadData<'_>,
+    headers: &Headers,
+    conn: &DbConn,
+) -> ApiResult<(Cipher, i64)> {
     let Some(size) = data.data.len().to_i64() else {
         err!("Attachment data size overflow");
     };
@@ -1724,36 +1784,24 @@ async fn save_attachment(
         err!("Attachment size can't be negative")
     }
 
-    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
         err!("Cipher doesn't exist")
     };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, &conn).await {
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid, conn).await {
         err!("Cipher is not write accessible")
     }
 
-    // In the v2 API, the attachment record has already been created,
-    // so the size limit needs to be adjusted to account for that.
-    let size_adjust = match &attachment {
-        None => 0,              // Legacy API
-        Some(a) => a.file_size, // v2 API
-    };
-
     // Keykeeper: by the plan of whoever owns the item, where plans are enforced.
-    super::keykeeper_plan_limits::attachment_must_fit(&cipher, size, size_adjust, &conn).await?;
+    super::keykeeper_plan_limits::attachment_must_fit(&cipher, size, credit, conn).await?;
 
-    if let Some(size_limit) = attachment_size_limit(&cipher, size_adjust, &conn).await?
+    if let Some(size_limit) = attachment_size_limit(&cipher, credit, conn).await?
         && size > size_limit
     {
         err!("Attachment storage limit exceeded with this file");
     }
 
-    let file_id = match &attachment {
-        Some(attachment) => attachment.id.clone(), // v2 API
-        None => crypto::generate_attachment_id(),  // Legacy API
-    };
-
-    if let Some(attachment) = &mut attachment {
+    if let Some(attachment) = attachment {
         // v2 API
 
         // Check the actual size against the size initially provided by
@@ -1772,42 +1820,16 @@ async fn save_attachment(
                 // Update the attachment with the actual file size.
                 attachment.file_size = size;
                 // Keykeeper: only the size, so its name and key stay as they're stored (keykeeper_stale_saves).
-                attachment.save_size(&conn).await?;
+                attachment.save_size(conn).await?;
             }
         } else {
-            attachment.delete(&conn).await.ok();
-
+            // Keykeeper: its row goes with the refusal, as with any other
+            // (keykeeper_attachment_uploads).
             err!(format!("Attachment size mismatch (expected within [{min_size}, {max_size}], got {size})"));
         }
-    } else {
-        // Legacy API
-
-        // SAFETY: This value is only stored in the database and is not used to access the file system.
-        // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
-        // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
-        let encrypted_filename = data.data.raw_name().map(|s| s.dangerous_unsafe_unsanitized_raw().to_string());
-
-        if encrypted_filename.is_none() {
-            err!("No filename provided")
-        }
-        if data.key.is_none() {
-            err!("No attachment key provided")
-        }
-        let attachment =
-            Attachment::new(file_id.clone(), cipher_id.clone(), encrypted_filename.unwrap(), size, data.key);
-        // Keykeeper: as in the v2 API (keykeeper_stale_saves).
-        let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
-        attachment.save_signed_in(signed_in.as_ref(), &conn).await?;
     }
 
-    save_temp_file(&PathType::Attachments, &format!("{cipher_id}/{file_id}"), data.data, true).await?;
-
-    // With the v2 API, post_attachment_v2() already did this when it created the attachment record
-    if attachment.is_none() {
-        notify_attachment_created(&cipher, headers, &conn, &nt).await;
-    }
-
-    Ok((cipher, conn))
+    Ok((cipher, size))
 }
 
 /// Sends the cipher update to the clients and logs the attachment event
@@ -1841,7 +1863,7 @@ async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &Db
 /// /ciphers/<cipher_id>/attachment/v2 route, which would otherwise conflict
 /// with this one.
 #[post("/ciphers/<cipher_id>/attachment/<attachment_id>", format = "multipart/form-data", data = "<data>", rank = 1)]
-async fn post_attachment_v2_data(
+pub(super) async fn post_attachment_v2_data(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
     data: Form<UploadData<'_>>,
@@ -1862,7 +1884,7 @@ async fn post_attachment_v2_data(
 
 /// Legacy API for creating an attachment associated with a cipher.
 #[post("/ciphers/<cipher_id>/attachment", format = "multipart/form-data", data = "<data>")]
-async fn post_attachment(
+pub(super) async fn post_attachment(
     cipher_id: CipherId,
     data: Form<UploadData<'_>>,
     headers: Headers,
@@ -1890,7 +1912,7 @@ async fn post_attachment_admin(
 }
 
 #[post("/ciphers/<cipher_id>/attachment/<attachment_id>/share", format = "multipart/form-data", data = "<data>")]
-async fn post_attachment_share(
+pub(super) async fn post_attachment_share(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
     data: Form<UploadData<'_>>,
@@ -1898,22 +1920,10 @@ async fn post_attachment_share(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    // Keykeeper: where plans are enforced, a file the owner's plan has no room
-    // for is refused before the one it replaces is deleted, so a refusal never
-    // costs anyone a file. Only once the delete below would go through, so
-    // nobody who can't write the item learns anything about its owner's plan.
-    if CONFIG.plans_enforced()
-        && let Some(replaced) = Attachment::find_by_id(&attachment_id, &conn).await
-        && replaced.cipher_uuid == cipher_id
-        && let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await
-        && cipher.is_write_accessible_to_user(&headers.user.uuid, &conn).await
-    {
-        let size = data.data.len().to_i64().unwrap_or(i64::MAX);
-        super::keykeeper_plan_limits::attachment_must_fit(&cipher, size, replaced.file_size, &conn).await?;
-    }
-
-    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, &conn, &nt).await?;
-    post_attachment(cipher_id, data, headers, conn, nt).await
+    // Keykeeper: the new file is written before the old one's row is
+    // replaced, and the old file is deleted last, so a refusal or a failure
+    // never costs anyone a file (keykeeper_attachment_uploads).
+    super::keykeeper_attachment_uploads::share(cipher_id, attachment_id, data.into_inner(), &headers, &conn, &nt).await
 }
 
 #[post("/ciphers/<cipher_id>/attachment/<attachment_id>/delete-admin")]
@@ -1939,7 +1949,7 @@ async fn delete_attachment_post(
 }
 
 #[delete("/ciphers/<cipher_id>/attachment/<attachment_id>")]
-async fn delete_attachment(
+pub(super) async fn delete_attachment(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
     headers: Headers,
@@ -2468,6 +2478,14 @@ async fn delete_cipher_attachment_by_id(
     nt: &Notify<'_>,
 ) -> JsonResult {
     let Some(attachment) = Attachment::find_by_id(attachment_id, conn).await else {
+        // Keykeeper: one whose upload was refused or failed, which deleted
+        // its row then, is answered as deleted, as the apps' clean-up after
+        // a failed upload expects (keykeeper_attachment_uploads).
+        if let Some(deleted) =
+            super::keykeeper_attachment_uploads::deleted_already(cipher_id, attachment_id, headers, conn).await?
+        {
+            return Ok(deleted);
+        }
         err!("Attachment doesn't exist")
     };
 

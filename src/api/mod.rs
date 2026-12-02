@@ -25,6 +25,8 @@ pub use crate::api::{
     core::record_client_seats_job,
     core::routes as core_routes,
     core::two_factor::send_incomplete_2fa_notifications,
+    // Keykeeper: the daily look for attachments whose file never came.
+    core::unfinished_uploads_job,
     core::{emergency_notification_reminder_job, emergency_request_timeout_job},
     core::{event_cleanup_job, events_routes as core_events_routes},
     core::{scim_catchers, scim_routes},
