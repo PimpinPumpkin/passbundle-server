@@ -85,7 +85,8 @@ mod reproductions {
     }
 
     pub(super) fn device(user: &User) -> Device {
-        Device::new(DeviceId::from(format!("device-{}", user.uuid)), user.uuid.clone(), "test".to_owned(), 9)
+        // At most 40 characters: PostgreSQL's devices.uuid is VARCHAR(40).
+        Device::new(DeviceId::from(format!("d-{}", user.uuid)), user.uuid.clone(), "test".to_owned(), 9)
     }
 
     /// A session of theirs, as the sign-in check reads their account now.
