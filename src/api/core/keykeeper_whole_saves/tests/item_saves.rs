@@ -691,6 +691,8 @@ crate::on_each_database!(two_saves_at_once, 3, two_saves_of_one_item_at_once);
 /// share), the organization it goes into (key share), and then its items
 /// (for update), the order a key change and an import take theirs, so it
 /// waits for one of them or the other way round, and never deadlocks.
+// Each is a module of its own with `on_postgresql` in it, which is how tier 1's
+// PostgreSQL job finds the tests to run (`-- --ignored on_postgresql`).
 #[cfg(postgresql)]
 mod locks {
     use super::*;
@@ -756,133 +758,112 @@ mod locks {
 
     /// A key change holds her account and her items: a move of one of them
     /// waits for it, and is saved after.
-    #[rocket::async_test]
-    #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-    async fn a_move_waits_for_a_key_change() {
-        let (pool, m) = pg().await;
-        let user = m.mia.user.uuid.clone();
-        let other = holding(&pool, move |conn| lock_account(&user, conn)).await;
-        let m = Arc::new(m);
-        let (mm, pool2) = (Arc::clone(&m), pool.clone());
-        let moving = tokio::spawn(async move { mm.moved(&mm.mia.bank, mm.share(&mm.mia.bank, "new"), &pool2).await });
-        tokio::time::sleep(ANOTHER_SAVE).await;
-        assert!(!moving.is_finished(), "the move waits for the key change's items");
-        other.commit_after(Duration::ZERO).await.unwrap();
-        assert_eq!(moving.await.unwrap(), Ok(()));
+    mod a_move_waits_for_a_key_change {
+        use super::*;
+
+        #[rocket::async_test]
+        #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
+        async fn on_postgresql() {
+            let (pool, m) = pg().await;
+            let user = m.mia.user.uuid.clone();
+            let other = holding(&pool, move |conn| lock_account(&user, conn)).await;
+            let m = Arc::new(m);
+            let (mm, pool2) = (Arc::clone(&m), pool.clone());
+            let moving =
+                tokio::spawn(async move { mm.moved(&mm.mia.bank, mm.share(&mm.mia.bank, "new"), &pool2).await });
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            assert!(!moving.is_finished(), "the move waits for the key change's items");
+            other.commit_after(Duration::ZERO).await.unwrap();
+            assert_eq!(moving.await.unwrap(), Ok(()));
+        }
     }
 
     /// A move holds her row, Acme's, and the item: a key change waits for
     /// the item, and then finds it moved, and is refused.
-    #[rocket::async_test]
-    #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-    async fn a_key_change_waits_for_a_move() {
-        let (pool, m) = pg().await;
-        let (user, org, bank) = (m.mia.user.uuid.clone(), m.mia.acme.uuid.clone(), m.mia.bank.uuid.clone());
-        let ids = vec![bank.clone()];
-        let other = holding(&pool, move |conn| lock_saves(&user, vec![org], ids, conn)).await;
-        let m = Arc::new(m);
-        let (mm, pool2) = (Arc::clone(&m), pool.clone());
-        let changing = tokio::spawn(async move { change_key(&mm.mia, mm.mia.key_change("rotated"), &pool2).await });
-        tokio::time::sleep(ANOTHER_SAVE).await;
-        assert!(!changing.is_finished(), "the key change waits for the item");
-        let org = m.mia.acme.uuid.clone();
-        other
-            .run(move |conn| {
-                diesel::update(ciphers::table.filter(ciphers::uuid.eq(bank)))
-                    .set((ciphers::user_uuid.eq(None::<UserId>), ciphers::organization_uuid.eq(Some(org))))
-                    .execute(conn)
-            })
-            .await
-            .unwrap();
-        other.commit_after(Duration::ZERO).await.unwrap();
-        // Refused under the lock, or for the item, if its checks came after
-        // the move was saved.
-        let refused = changing.await.unwrap();
-        assert!(
-            [Err(CHANGED_MEANWHILE.to_owned()), Err("Cipher doesn't exist".to_owned())].contains(&refused),
-            "{refused:?}"
-        );
-        assert!(!conn_rows(&pool).await.values().flatten().any(|row| row.contains("rotated:")), "nothing of it");
+    mod a_key_change_waits_for_a_move {
+        use super::*;
+
+        #[rocket::async_test]
+        #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
+        async fn on_postgresql() {
+            let (pool, m) = pg().await;
+            let (user, org, bank) = (m.mia.user.uuid.clone(), m.mia.acme.uuid.clone(), m.mia.bank.uuid.clone());
+            let ids = vec![bank.clone()];
+            let other = holding(&pool, move |conn| lock_saves(&user, vec![org], ids, conn)).await;
+            let m = Arc::new(m);
+            let (mm, pool2) = (Arc::clone(&m), pool.clone());
+            let changing = tokio::spawn(async move { change_key(&mm.mia, mm.mia.key_change("rotated"), &pool2).await });
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            assert!(!changing.is_finished(), "the key change waits for the item");
+            let org = m.mia.acme.uuid.clone();
+            other
+                .run(move |conn| {
+                    diesel::update(ciphers::table.filter(ciphers::uuid.eq(bank)))
+                        .set((ciphers::user_uuid.eq(None::<UserId>), ciphers::organization_uuid.eq(Some(org))))
+                        .execute(conn)
+                })
+                .await
+                .unwrap();
+            other.commit_after(Duration::ZERO).await.unwrap();
+            // Refused under the lock, or for the item, if its checks came after
+            // the move was saved.
+            let refused = changing.await.unwrap();
+            assert!(
+                [Err(CHANGED_MEANWHILE.to_owned()), Err("Cipher doesn't exist".to_owned())].contains(&refused),
+                "{refused:?}"
+            );
+            assert!(!conn_rows(&pool).await.values().flatten().any(|row| row.contains("rotated:")), "nothing of it");
+        }
     }
 
     /// Adding an event destination holds her row and Acme's: a new item of
     /// Acme's waits at her row, before it takes Acme's, and is saved after.
     /// It used to take Acme's first, when its row was written, and then hers,
     /// for who saved it: the other order, which could deadlock.
-    #[rocket::async_test]
-    #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-    async fn a_new_shared_item_waits_for_an_event_destination() {
-        let (pool, m) = pg().await;
-        let other = holding(&pool, as_an_event_destination(m.mia.user.uuid.clone(), m.mia.acme.uuid.clone())).await;
-        let m = Arc::new(m);
-        let (mm, pool2) = (Arc::clone(&m), pool.clone());
-        let creating = tokio::spawn(async move { mm.created(mm.create("new"), &pool2).await });
-        tokio::time::sleep(ANOTHER_SAVE).await;
-        assert!(!creating.is_finished(), "the new item waits");
-        other.commit_after(Duration::ZERO).await.unwrap();
-        assert_eq!(creating.await.unwrap(), Ok(()));
+    mod a_new_shared_item_waits_for_an_event_destination {
+        use super::*;
+
+        #[rocket::async_test]
+        #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
+        async fn on_postgresql() {
+            let (pool, m) = pg().await;
+            let other = holding(&pool, as_an_event_destination(m.mia.user.uuid.clone(), m.mia.acme.uuid.clone())).await;
+            let m = Arc::new(m);
+            let (mm, pool2) = (Arc::clone(&m), pool.clone());
+            let creating = tokio::spawn(async move { mm.created(mm.create("new"), &pool2).await });
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            assert!(!creating.is_finished(), "the new item waits");
+            other.commit_after(Duration::ZERO).await.unwrap();
+            assert_eq!(creating.await.unwrap(), Ok(()));
+        }
     }
 
     /// The other way round: a new item of Acme's holds her row and Acme's,
     /// and an event destination waits for her row until it's saved.
-    #[rocket::async_test]
-    #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-    async fn an_event_destination_waits_for_a_new_shared_item() {
-        let (pool, m) = pg().await;
-        let (user, org) = (m.mia.user.uuid.clone(), m.mia.acme.uuid.clone());
-        let (by, into) = (user.clone(), org.clone());
-        let mut new = Cipher::new(1, "new:name".to_owned());
-        new.organization_uuid = Some(org.clone());
-        new.data = "{}".to_owned();
-        let ids = vec![new.uuid.clone()];
-        let saving = holding(&pool, move |conn| lock_saves(&by, vec![into], ids, conn)).await;
-        let destination = pool.another_request().await;
-        let adding = tokio::spawn(async move {
-            let locked = destination.run(as_an_event_destination(user, org)).await;
-            (locked, destination)
-        });
-        tokio::time::sleep(ANOTHER_SAVE).await;
-        assert!(!adding.is_finished(), "the event destination waits for her row");
-        let (by, team) = (m.mia.user.uuid.clone(), m.team.uuid.clone());
-        saving
-            .run(move |conn| {
-                let item = PreparedItem {
-                    cipher: new,
-                    history: History::Saved,
-                    attachments: Vec::new(),
-                    folder: None,
-                    favorite: None,
-                    archived: ArchiveChange::Keep,
-                    collections: vec![team],
-                };
-                item.write(&by, Utc::now().naive_utc(), conn)
-            })
-            .await
-            .unwrap();
-        saving.commit_after(Duration::ZERO).await.unwrap();
-        let (locked, destination) = adding.await.unwrap();
-        assert_eq!(locked, Ok(()), "no deadlock");
-        destination.commit_after(Duration::ZERO).await.unwrap();
-    }
+    mod an_event_destination_waits_for_a_new_shared_item {
+        use super::*;
 
-    /// An import and a move into the same organization take the same locks,
-    /// which don't conflict: neither waits for the other, in either order.
-    #[rocket::async_test]
-    #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
-    async fn an_import_and_a_move_into_one_organization() {
-        let (pool, m) = pg().await;
-        let m = Arc::new(m);
-        for first in ["import", "move"] {
-            let mia = &m.mia;
-            let (user, org) = (mia.user.uuid.clone(), mia.acme.uuid.clone());
-            let other = if first == "import" {
-                // An import's locks, and a new item and shared folder of Acme's.
-                let (team, by) = (m.team.uuid.clone(), user.clone());
-                holding(&pool, move |conn| {
-                    lock_importer(&by, conn)?;
-                    let mut new = Cipher::new(1, "imported".to_owned());
-                    new.organization_uuid = Some(org);
-                    new.data = "{}".to_owned();
+        #[rocket::async_test]
+        #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
+        async fn on_postgresql() {
+            let (pool, m) = pg().await;
+            let (user, org) = (m.mia.user.uuid.clone(), m.mia.acme.uuid.clone());
+            let (by, into) = (user.clone(), org.clone());
+            let mut new = Cipher::new(1, "new:name".to_owned());
+            new.organization_uuid = Some(org.clone());
+            new.data = "{}".to_owned();
+            let ids = vec![new.uuid.clone()];
+            let saving = holding(&pool, move |conn| lock_saves(&by, vec![into], ids, conn)).await;
+            let destination = pool.another_request().await;
+            let adding = tokio::spawn(async move {
+                let locked = destination.run(as_an_event_destination(user, org)).await;
+                (locked, destination)
+            });
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            assert!(!adding.is_finished(), "the event destination waits for her row");
+            let (by, team) = (m.mia.user.uuid.clone(), m.team.uuid.clone());
+            saving
+                .run(move |conn| {
                     let item = PreparedItem {
                         cipher: new,
                         history: History::Saved,
@@ -895,26 +876,68 @@ mod locks {
                     item.write(&by, Utc::now().naive_utc(), conn)
                 })
                 .await
-            } else {
-                let ids = vec![mia.card.uuid.clone()];
-                holding(&pool, move |conn| lock_saves(&user, vec![org], ids, conn)).await
-            };
-            let (mm, pool2) = (Arc::clone(&m), pool.clone());
-            let second = tokio::spawn(async move {
-                if first == "import" {
-                    mm.moved(&mm.mia.note, mm.share(&mm.mia.note, "new"), &pool2).await
+                .unwrap();
+            saving.commit_after(Duration::ZERO).await.unwrap();
+            let (locked, destination) = adding.await.unwrap();
+            assert_eq!(locked, Ok(()), "no deadlock");
+            destination.commit_after(Duration::ZERO).await.unwrap();
+        }
+    }
+
+    /// An import and a move into the same organization take the same locks,
+    /// which don't conflict: neither waits for the other, in either order.
+    mod an_import_and_a_move_into_one_organization {
+        use super::*;
+
+        #[rocket::async_test]
+        #[ignore = "needs a PostgreSQL server, named by KK_TEST_POSTGRESQL_URL"]
+        async fn on_postgresql() {
+            let (pool, m) = pg().await;
+            let m = Arc::new(m);
+            for first in ["import", "move"] {
+                let mia = &m.mia;
+                let (user, org) = (mia.user.uuid.clone(), mia.acme.uuid.clone());
+                let other = if first == "import" {
+                    // An import's locks, and a new item and shared folder of Acme's.
+                    let (team, by) = (m.team.uuid.clone(), user.clone());
+                    holding(&pool, move |conn| {
+                        lock_importer(&by, conn)?;
+                        let mut new = Cipher::new(1, "imported".to_owned());
+                        new.organization_uuid = Some(org);
+                        new.data = "{}".to_owned();
+                        let item = PreparedItem {
+                            cipher: new,
+                            history: History::Saved,
+                            attachments: Vec::new(),
+                            folder: None,
+                            favorite: None,
+                            archived: ArchiveChange::Keep,
+                            collections: vec![team],
+                        };
+                        item.write(&by, Utc::now().naive_utc(), conn)
+                    })
+                    .await
                 } else {
-                    let mut data = mm.share(&mm.mia.note, "imported");
-                    let item = data["cipher"].take();
-                    let data = json!({"ciphers": [item], "collections": [{"id": mm.team.uuid, "name": "x"}],
-                        "collectionRelationships": [{"key": 0, "value": 0}]});
-                    import_into_acme(&mm, data, &pool2).await
-                }
-            });
-            // It's saved while the other still holds its locks.
-            let saved = tokio::time::timeout(Duration::from_secs(10), second).await;
-            assert_eq!(saved.ok().map(Result::unwrap), Some(Ok(())), "after the {first}, nothing waits");
-            other.commit_after(Duration::ZERO).await.unwrap();
+                    let ids = vec![mia.card.uuid.clone()];
+                    holding(&pool, move |conn| lock_saves(&user, vec![org], ids, conn)).await
+                };
+                let (mm, pool2) = (Arc::clone(&m), pool.clone());
+                let second = tokio::spawn(async move {
+                    if first == "import" {
+                        mm.moved(&mm.mia.note, mm.share(&mm.mia.note, "new"), &pool2).await
+                    } else {
+                        let mut data = mm.share(&mm.mia.note, "imported");
+                        let item = data["cipher"].take();
+                        let data = json!({"ciphers": [item], "collections": [{"id": mm.team.uuid, "name": "x"}],
+                            "collectionRelationships": [{"key": 0, "value": 0}]});
+                        import_into_acme(&mm, data, &pool2).await
+                    }
+                });
+                // It's saved while the other still holds its locks.
+                let saved = tokio::time::timeout(Duration::from_secs(10), second).await;
+                assert_eq!(saved.ok().map(Result::unwrap), Some(Ok(())), "after the {first}, nothing waits");
+                other.commit_after(Duration::ZERO).await.unwrap();
+            }
         }
     }
 }
