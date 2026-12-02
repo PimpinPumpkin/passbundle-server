@@ -1087,20 +1087,33 @@ async fn delete_user(caller: &ScimCaller, id: &str, conn: &DbConn, nt: &Notify<'
         note_protected(&person, org, Some(false), conn).await?;
         return Err(ScimError::forbidden(PROTECTED));
     }
-    log_scim_event(EventType::OrganizationUserRemoved, &person.member.uuid, org, &caller.ip, conn).await;
-    // Keykeeper: a removal holds (DESIGN.md, "Offboarding").
-    super::keykeeper_offboarding::before_removal(&person.member, super::keykeeper_offboarding::By::Directory, conn)
-        .await?;
-    nt.send_user_update(UpdateType::SyncOrgKeys, &person.user, None, conn).await;
-    if !CONFIG.mail_enabled()
-        && !Membership::find_invited_by_user(&person.user.uuid, conn)
-            .await
-            .into_iter()
-            .any(|m| m.uuid != person.member.uuid)
-    {
-        Invitation::take(&person.user.email, conn).await;
+    // Keykeeper: a removal holds (DESIGN.md, "Offboarding"): the
+    // organization's record of it is saved with it, in one transaction
+    // (keykeeper_stale_memberships, `remove`), and the event, the push, and
+    // the rest go once it's saved.
+    let removal =
+        super::keykeeper_offboarding::removal(&person.member, super::keykeeper_offboarding::By::Directory, conn).await;
+    let removed = super::keykeeper_offboarding::MemberEvent::by_directory(
+        EventType::OrganizationUserRemoved,
+        &person.member,
+        &caller.ip,
+        conn,
+    )
+    .await;
+    if person.member.remove(removal.record(), conn).await? {
+        person.member.after_removed(conn).await?;
+        removal.after(conn).await?;
+        removed.log(conn).await;
+        nt.send_user_update(UpdateType::SyncOrgKeys, &person.user, None, conn).await;
+        if !CONFIG.mail_enabled()
+            && !Membership::find_invited_by_user(&person.user.uuid, conn)
+                .await
+                .into_iter()
+                .any(|m| m.uuid != person.member.uuid)
+        {
+            Invitation::take(&person.user.email, conn).await;
+        }
     }
-    person.member.delete(conn).await?;
     Ok(ScimResponse::no_content())
 }
 

@@ -250,8 +250,13 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                 && !sync_members.contains(user_external_id)
                 && member.atype != MembershipType::Owner
             {
-                offboarding::before_removal(&member, offboarding::By::Directory, &conn).await?;
-                member.delete(&conn).await?;
+                // Keykeeper: the organization's record of it saved with it, and
+                // the rest once it's saved (keykeeper_offboarding.rs).
+                let removal = offboarding::removal(&member, offboarding::By::Directory, &conn).await;
+                if member.remove(removal.record(), &conn).await? {
+                    member.after_removed(&conn).await?;
+                    removal.after(&conn).await?;
+                }
             }
         }
     }

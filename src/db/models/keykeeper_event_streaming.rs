@@ -1421,6 +1421,14 @@ async fn actor_json(user: Option<&UserId>, system: Option<i32>, conn: &DbConn) -
     }
 }
 
+/// The member an event is about, as destinations get them, read now: for
+/// an event logged once they're no longer a member (a removal, or leaving),
+/// whose own target then has only the membership's id. Given to its save
+/// with `EVENT_EXTRAS` (keykeeper_offboarding, `MemberEvent`).
+pub async fn member_as_target(member: &MembershipId, conn: &DbConn) -> Value {
+    member_target(member, conn).await
+}
+
 async fn member_target(member: &MembershipId, conn: &DbConn) -> Value {
     let mut target = json!({ "type": "member", "id": member });
     if let Some(m) = Membership::find_by_uuid(member, conn).await {

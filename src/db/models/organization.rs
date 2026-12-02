@@ -770,31 +770,15 @@ impl Membership {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
-        // Keykeeper: the membership's row before its shared folders and
-        // groups, as a save of it takes them (keykeeper_stale_memberships).
-        self.lock_for_removal(conn).await?;
-
-        CollectionUser::delete_all_by_user_and_org(&self.user_uuid, &self.org_uuid, conn).await?;
-        GroupUser::delete_all_by_member(&self.uuid, conn).await?;
-        // Keykeeper: and their link to the organization's single sign-on, so
-        // sessions it started stop refreshing (keykeeper_sso::sso_session_live)
-        // and someone who comes back links again.
-        super::SsoLink::delete(&self.org_uuid, &self.user_uuid, conn).await?;
-
-        let user_uuid = self.user_uuid.clone();
-        let deleted: EmptyResult = conn
-            .run(move |conn| {
-                diesel::delete(users_organizations::table.filter(users_organizations::uuid.eq(self.uuid)))
-                    .execute(conn)
-                    .map_res("Error removing user from organization")
-            })
-            .await;
-        deleted?;
-        // Keykeeper: and their own passwords' numbers, once no organization
-        // sees them (keykeeper_member_health): leaving, being removed, the
-        // organization deleted.
-        super::MemberHealth::forget_unless_seen(&user_uuid, conn).await.map(|_| ())
+        // Keykeeper: their shared folders, groups, link to the organization's
+        // single sign-on, and membership in one transaction that holds the
+        // membership's row from its start (keykeeper_stale_memberships,
+        // `remove`); then their revision date, and their own passwords'
+        // numbers once no organization sees them (keykeeper_member_health).
+        if self.remove(None, conn).await? {
+            self.after_removed(conn).await?;
+        }
+        Ok(())
     }
 
     pub async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
