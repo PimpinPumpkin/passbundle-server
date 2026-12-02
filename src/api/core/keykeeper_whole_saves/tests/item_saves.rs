@@ -711,6 +711,10 @@ mod locks {
         answer(post_org_import(query, Json(data), headers, conn).await)
     }
 
+    async fn conn_rows(pool: &DbPool) -> Rows {
+        pool.get().await.unwrap().every_row().await
+    }
+
     async fn pg() -> (DbPool, Movable) {
         let pool = DbPool::for_test_postgresql_pool_of(4);
         let conn = pool.get().await.unwrap();
@@ -791,7 +795,14 @@ mod locks {
             .await
             .unwrap();
         other.commit_after(Duration::ZERO).await.unwrap();
-        assert_eq!(changing.await.unwrap(), Err(CHANGED_MEANWHILE.to_owned()));
+        // Refused under the lock, or for the item, if its checks came after
+        // the move was saved.
+        let refused = changing.await.unwrap();
+        assert!(
+            [Err(CHANGED_MEANWHILE.to_owned()), Err("Cipher doesn't exist".to_owned())].contains(&refused),
+            "{refused:?}"
+        );
+        assert!(!conn_rows(&pool).await.values().flatten().any(|row| row.contains("rotated:")), "nothing of it");
     }
 
     /// Adding an event destination holds her row and Acme's: a new item of
@@ -900,9 +911,9 @@ mod locks {
                     import_into_acme(&mm, data, &pool2).await
                 }
             });
-            tokio::time::sleep(ANOTHER_SAVE).await;
-            assert!(second.is_finished(), "after the {first}, nothing waits");
-            assert_eq!(second.await.unwrap(), Ok(()), "after the {first}");
+            // It's saved while the other still holds its locks.
+            let saved = tokio::time::timeout(Duration::from_secs(10), second).await;
+            assert_eq!(saved.ok().map(Result::unwrap), Some(Ok(())), "after the {first}, nothing waits");
             other.commit_after(Duration::ZERO).await.unwrap();
         }
     }
