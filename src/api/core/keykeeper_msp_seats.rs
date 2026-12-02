@@ -22,6 +22,14 @@
 // bills its own clients from can't disagree. Where plans are enforced and a
 // payment provider is set, the daily job also reads each organization with a
 // Business plan of its own (`org_seats`), by the same rule for what a seat is.
+//
+// Each reading also records whether the client was marked as the MSP's own
+// company then. From those, and nothing else, a month works out whether the
+// own company's seats are free (`Summary::own_company`, `OwnCompanyTerms`),
+// for the invoice and the report alike, so marking a client later never
+// changes a past month. Only where plans are enforced and
+// MSP_OWN_COMPANY_SEATS isn't 0; elsewhere the report and its CSV don't
+// mention it. See DESIGN.md, "An MSP's own company".
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -38,13 +46,14 @@ use rocket::{
 use serde_json::Value;
 
 use crate::{
+    CONFIG,
     api::{ApiResult, EmptyResult},
     auth::Headers,
     db::{
         DbConn, DbPool,
         models::{
-            ClientSeats, MembershipId, MspId, MspMembership, MspRole, OrgSeats, OrganizationId,
-            business_orgs_of_their_own,
+            ClientSeats, MembershipId, MspId, MspMembership, MspOwnCompany, MspRole, OrgSeats, OrganizationId, Plan,
+            PlanInvoice, PlanOwner, business_orgs_of_their_own,
             keykeeper_msp_seats::{all_msps, clients_now, joined_members, staff_users},
         },
     },
@@ -63,6 +72,8 @@ struct Reading {
     org: OrganizationId,
     name: String,
     seats: i64,
+    /// Whether it's marked as the MSP's own company now.
+    own_company: bool,
 }
 
 /// Each of the MSP's clients now, with its seats. A database error is an
@@ -71,11 +82,13 @@ async fn read_now(msp_id: &MspId, conn: &DbConn) -> ApiResult<Vec<Reading>> {
     let staff = staff_users(msp_id, conn).await?;
     let ours: HashSet<MembershipId> =
         MspMembership::try_find_by_msp(msp_id, conn).await?.into_iter().map(|m| m.membership_uuid).collect();
+    let own_company = MspOwnCompany::find(msp_id, conn).await?;
     let mut readings = Vec::new();
     for (org, name) in clients_now(msp_id, conn).await? {
         let joined = joined_members(&org, conn).await?;
         let seats = joined.iter().filter(|(member, user)| !ours.contains(member) && !staff.contains(user)).count();
         readings.push(Reading {
+            own_company: own_company.as_ref() == Some(&org),
             org,
             name,
             seats: i64::try_from(seats).unwrap_or(i64::MAX),
@@ -152,6 +165,7 @@ async fn record_msp(msp_id: &MspId, day: &str, conn: &DbConn) -> EmptyResult {
             day: day.to_owned(),
             seats: i32::try_from(r.seats).unwrap_or(i32::MAX),
             org_name: r.name,
+            own_company: r.own_company,
         })
         .collect();
     ClientSeats::record(rows, conn).await
@@ -224,6 +238,18 @@ struct Line {
     /// Its seats as each day of the month counts them, from the first
     /// through the last day counted: what `seat_days` adds up.
     by_day: Vec<i64>,
+    /// The days it has a reading on (today's is as it is now, this month).
+    read_on: BTreeSet<String>,
+    /// Those on which it was marked as the MSP's own company.
+    marked_on: BTreeSet<String>,
+}
+
+impl Line {
+    /// Its seat-days after the month's first `free_days`: the days that are
+    /// billed.
+    fn billed_seat_days(&self, free_days: i64) -> i64 {
+        self.by_day.iter().skip(usize::try_from(free_days).unwrap_or(usize::MAX)).sum()
+    }
 }
 
 /// A month's seats, by client.
@@ -234,9 +260,61 @@ struct Summary {
     /// The last day counted: today in this month, the month's last day before.
     through: NaiveDate,
     lines: Vec<Line>,
+    /// The days any client has a reading on, in order.
+    read: Vec<String>,
 }
 
 impl Summary {
+    /// The client the month counts for as the MSP's own company: the only one
+    /// marked on any day with a reading, and there and marked on every one.
+    /// In the month the MSP was made (`new_msp`), on every one from the
+    /// client's first. So for a month in which the mark was made, replaced,
+    /// or cleared partway through, or its client left, there's none.
+    fn own_company(&self, new_msp: bool) -> Option<&Line> {
+        let mut marked = self.lines.iter().filter(|line| !line.marked_on.is_empty());
+        let only = marked.next()?;
+        if marked.next().is_some() {
+            return None;
+        }
+        Self::marked_throughout(only, &self.read, new_msp).then_some(only)
+    }
+
+    /// Whether `line` is there and marked on every one of `days`; with
+    /// `new_msp`, on every one from its first reading.
+    fn marked_throughout(line: &Line, days: &[String], new_msp: bool) -> bool {
+        days.iter().skip_while(|day| new_msp && !line.read_on.contains(*day)).all(|day| line.marked_on.contains(day))
+    }
+
+    /// This month (`through` is today): whether it can still count for
+    /// `line`'s client if it's the one marked now and stays marked. A mark
+    /// another client has now would be replaced, so only one it had on an
+    /// earlier day stands in the way, or one that a client that has since
+    /// left had at a reading today.
+    fn counts_if_marked(&self, line: &Line, new_msp: bool) -> bool {
+        let today = day_text(self.through);
+        let no_other = self
+            .lines
+            .iter()
+            .filter(|other| other.id != line.id)
+            .all(|other| other.marked_on.iter().all(|day| other.current && *day == today));
+        let before: Vec<String> = self.read.iter().filter(|day| **day < today).cloned().collect();
+        no_other && Self::marked_throughout(line, &before, new_msp)
+    }
+
+    /// Billed seat-days after the first `free_days`: those of `company`, and
+    /// everyone else's.
+    fn split(&self, company: Option<&OrganizationId>, free_days: i64) -> (i64, i64) {
+        let (mut own, mut others) = (0, 0);
+        for line in &self.lines {
+            if Some(&line.id) == company {
+                own += line.billed_seat_days(free_days);
+            } else {
+                others += line.billed_seat_days(free_days);
+            }
+        }
+        (own, others)
+    }
+
     fn seat_days(&self) -> i64 {
         self.lines.iter().map(|l| l.seat_days).sum()
     }
@@ -288,6 +366,8 @@ pub(crate) struct DayReading {
     pub day: String,
     pub seats: i64,
     pub name: String,
+    /// Whether it was marked as its MSP's own company then.
+    pub own_company: bool,
 }
 
 impl From<&ClientSeats> for DayReading {
@@ -297,6 +377,7 @@ impl From<&ClientSeats> for DayReading {
             day: row.day.clone(),
             seats: i64::from(row.seats),
             name: row.org_name.clone(),
+            own_company: row.own_company,
         }
     }
 }
@@ -308,6 +389,7 @@ impl From<&OrgSeats> for DayReading {
             day: row.day.clone(),
             seats: i64::from(row.seats),
             name: String::new(),
+            own_company: false,
         }
     }
 }
@@ -334,6 +416,7 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
         name: String,
         name_day: String,
         days: BTreeMap<String, i64>,
+        marked_on: BTreeSet<String>,
     }
     let through = today.unwrap_or_else(|| last_of_month(first));
     let (first_text, through_text) = (day_text(first), day_text(through));
@@ -353,12 +436,16 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
             name: row.name.clone(),
             name_day: row.day.clone(),
             days: BTreeMap::new(),
+            marked_on: BTreeSet::new(),
         });
         if row.day >= client.name_day {
             client.name.clone_from(&row.name);
             client.name_day.clone_from(&row.day);
         }
         client.days.insert(row.day.clone(), row.seats);
+        if row.own_company {
+            client.marked_on.insert(row.day.clone());
+        }
     }
     if let Some(today) = &today_text {
         read.insert(today.clone());
@@ -368,10 +455,17 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
                 name: reading.name.clone(),
                 name_day: today.clone(),
                 days: BTreeMap::new(),
+                marked_on: BTreeSet::new(),
             });
             client.name.clone_from(&reading.name);
             client.name_day.clone_from(today);
             client.days.insert(today.clone(), reading.seats);
+            // As its mark is now, too, in place of one read earlier today.
+            if reading.own_company {
+                client.marked_on.insert(today.clone());
+            } else {
+                client.marked_on.remove(today);
+            }
         }
     }
     let sources: Vec<Source> = first
@@ -410,6 +504,8 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
                 current: is_current,
                 name: client.name,
                 id: client.id,
+                read_on: client.days.into_keys().collect(),
+                marked_on: client.marked_on,
             }
         })
         .collect();
@@ -418,6 +514,62 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
         days_in_month: days_in_month(first),
         through,
         lines,
+        read: read.into_iter().collect(),
+    }
+}
+
+/// The terms on which an MSP's own company's seats are free, where they are
+/// at all (DESIGN.md, "An MSP's own company").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnCompanyTerms {
+    /// The other clients' prorated seats it takes (MSP_OWN_COMPANY_SEATS).
+    seats: i64,
+    /// How many of those there are for each free one (MSP_OWN_COMPANY_RATIO).
+    ratio: i64,
+}
+
+impl OwnCompanyTerms {
+    /// None where plans aren't enforced or `seats` is 0, which turns this
+    /// off. Neither is ever below 1 otherwise: a ratio of 0 would be no cap.
+    pub fn new(enforced: bool, seats: i64, ratio: i64) -> Option<Self> {
+        (enforced && seats > 0 && ratio > 0).then_some(Self {
+            seats,
+            ratio,
+        })
+    }
+
+    pub fn from_config() -> Option<Self> {
+        Self::new(CONFIG.plans_enforced(), CONFIG.msp_own_company_seats(), CONFIG.msp_own_company_ratio())
+    }
+
+    /// How many of the own company's `own` seat-days are free, beside its
+    /// other clients' `others`, both on the days the bill counts: none unless
+    /// the others come to enough, and then one for every `ratio` of theirs at
+    /// most, to a whole seat-day. Never more than `own`.
+    fn free_seat_days(self, own: i64, others: i64, days_in_month: i64) -> i64 {
+        if others < self.seats.saturating_mul(days_in_month) {
+            0
+        } else {
+            own.min(others / self.ratio)
+        }
+    }
+}
+
+/// What working out an MSP's month needs to know about its own company.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnCompanyRule {
+    pub terms: OwnCompanyTerms,
+    /// The month is the one the MSP was made in.
+    pub new_msp: bool,
+}
+
+impl OwnCompanyRule {
+    /// For an MSP made at `made_at`, for the month that starts on `first`.
+    pub fn new(terms: OwnCompanyTerms, made_at: NaiveDateTime, first: NaiveDate) -> Self {
+        Self {
+            terms,
+            new_msp: first_of_month(made_at.date()) == first,
+        }
     }
 }
 
@@ -426,13 +578,20 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
 pub(crate) struct InvoiceFigures {
     /// 28 to 31: what the seat-days are divided by, whatever was free.
     pub days_in_month: i64,
-    /// The seat-days of the days that are billed.
+    /// The seat-days that are billed: those of the days that are, without
+    /// the MSP's own company's free ones.
     pub seat_days: i64,
     /// The days that aren't: those that start before `free_until`.
     pub free_days: i64,
     /// Prorated seats in hundredths: `seat_days` over `days_in_month`,
     /// rounded half up.
     pub prorated: i64,
+    /// The MSP's own company's seat-days that are free, on the days that are
+    /// billed. 0 unless the month counts for it.
+    pub own_free_seat_days: i64,
+    /// The whole pool's prorated seats in hundredths, the free ones too:
+    /// what picks the price. Without free ones, the same as `prorated`.
+    pub pool: i64,
 }
 
 /// The first day of `first`'s month that's billed: the first that starts at
@@ -451,29 +610,142 @@ fn first_billed_day(first: NaiveDate, free_until: Option<NaiveDateTime>) -> Naiv
     from.max(first)
 }
 
+/// How many of the days of `first`'s month aren't billed: those that start
+/// before `free_until`.
+fn free_days_in(first: NaiveDate, free_until: Option<NaiveDateTime>) -> i64 {
+    (first_billed_day(first, free_until) - first).num_days().clamp(0, days_in_month(first))
+}
+
 /// A month that has ended, for an invoice: the same lines as the report for
 /// the same readings (`summarize`), added up over the days that are billed,
 /// and prorated over all of the month's days with the report's rounding. Days
 /// that start before `free_until` aren't billed, so a month that's partly
 /// free bills only its other days' seat-days, still divided by all of its
-/// days. None for a month that isn't `YYYY-MM`.
+/// days. With `rule`, an MSP's own company's free seat-days aren't billed
+/// either, but still count toward what picks the price. None for a month that
+/// isn't `YYYY-MM`.
 pub(crate) fn month_to_invoice(
     month: &str,
     readings: &[DayReading],
     free_until: Option<NaiveDateTime>,
+    rule: Option<OwnCompanyRule>,
 ) -> Option<InvoiceFigures> {
     let first = parse_month(month)?;
     let summary = summarize(first, readings, &[], None);
-    let billed_from = first_billed_day(first, free_until);
-    let free_days = (billed_from - first).num_days().clamp(0, summary.days_in_month);
-    let skip = usize::try_from(free_days).unwrap_or(usize::MAX);
-    let seat_days = summary.lines.iter().map(|line| line.by_day.iter().skip(skip).sum::<i64>()).sum();
+    let days = summary.days_in_month;
+    let free_days = free_days_in(first, free_until);
+    let (_, whole_pool) = summary.split(None, free_days);
+    let own_free_seat_days = rule.map_or(0, |rule| match summary.own_company(rule.new_msp) {
+        Some(company) => {
+            let (own, others) = summary.split(Some(&company.id), free_days);
+            rule.terms.free_seat_days(own, others, days)
+        }
+        None => 0,
+    });
+    let seat_days = whole_pool - own_free_seat_days;
     Some(InvoiceFigures {
-        days_in_month: summary.days_in_month,
+        days_in_month: days,
         seat_days,
         free_days,
-        prorated: hundredths(seat_days, summary.days_in_month),
+        prorated: hundredths(seat_days, days),
+        own_free_seat_days,
+        pool: hundredths(whole_pool, days),
     })
+}
+
+/// A month's report of the MSP's own company, where plans are enforced and
+/// MSP_OWN_COMPANY_SEATS isn't 0. Seat-days here are those the bill counts.
+#[derive(Debug, PartialEq, Eq)]
+struct OwnCompanyReport {
+    terms: OwnCompanyTerms,
+    /// This month, the client marked now; in an earlier one, the client the
+    /// month counts for.
+    company: Option<OrganizationId>,
+    /// Whether the month counts for it: so far, this month.
+    counts: bool,
+    /// Its seat-days, its free ones, and the other clients'.
+    own: i64,
+    free: i64,
+    others: i64,
+    /// This month only: what the others' come to at its end, if every day
+    /// left has today's seats.
+    others_expected: Option<i64>,
+    /// How many of the month's first days aren't billed.
+    free_days: i64,
+    /// This month only: the clients the pool covers now that the month can
+    /// still count for, if marked now.
+    can_count: BTreeSet<String>,
+}
+
+impl OwnCompanyReport {
+    /// From the same lines, the same terms, and the same free days as the
+    /// month's invoice. An earlier month that has an invoice has that
+    /// invoice's free days and free seats, whatever they'd be now.
+    fn new(
+        summary: &Summary,
+        rule: OwnCompanyRule,
+        free_until: Option<NaiveDateTime>,
+        invoice: Option<&PlanInvoice>,
+        this_month: bool,
+    ) -> Self {
+        let days = summary.days_in_month;
+        let today = day_text(summary.through);
+        let free_days = invoice
+            .map_or_else(|| free_days_in(first_of_month(summary.through), free_until), |row| i64::from(row.free_days));
+        let counted = summary.own_company(rule.new_msp).map(|line| line.id.clone());
+        let company = if this_month {
+            summary.lines.iter().find(|line| line.current && line.marked_on.contains(&today)).map(|l| l.id.clone())
+        } else {
+            counted.clone()
+        };
+        let counts = company.is_some() && company == counted;
+        let (own, others) = summary.split(company.as_ref(), free_days);
+        let free = match invoice {
+            Some(row) => row.own_free_seat_days,
+            None if counts => rule.terms.free_seat_days(own, others, days),
+            None => 0,
+        };
+        let others_expected = this_month.then(|| {
+            let billed_days_left = days - i64::from(summary.through.day()).max(free_days);
+            let others_today: i64 =
+                summary.lines.iter().filter(|line| Some(&line.id) != company.as_ref()).filter_map(|l| l.today).sum();
+            others + others_today * billed_days_left
+        });
+        let can_count = summary
+            .lines
+            .iter()
+            .filter(|line| this_month && line.current && summary.counts_if_marked(line, rule.new_msp))
+            .map(|line| line.id.to_string())
+            .collect();
+        Self {
+            terms: rule.terms,
+            company,
+            counts,
+            own,
+            free,
+            others,
+            others_expected,
+            free_days,
+            can_count,
+        }
+    }
+
+    fn to_json(&self, summary: &Summary) -> Value {
+        let seats = |seat_days| hundredths_value(summary.prorated(seat_days));
+        let name = summary.lines.iter().find(|line| Some(&line.id) == self.company.as_ref()).map(|line| &line.name);
+        json!({
+            "id": self.company,
+            "name": name,
+            "counts": self.counts,
+            "seatsNeeded": self.terms.seats,
+            "ratio": self.terms.ratio,
+            "freeDays": self.free_days,
+            "otherSeats": seats(self.others),
+            "otherSeatsExpected": self.others_expected.map(seats),
+            "seats": seats(self.own),
+            "freeSeats": seats(self.free),
+        })
+    }
 }
 
 /// A CSV field: quoted when it must be, and never read as a formula by a
@@ -495,31 +767,52 @@ fn csv_field(text: &str) -> String {
 /// accents right. Each line has what its prorated seats come from (seat-days
 /// and the days in the month) and the last day counted, so a file saved
 /// partway through a month says so. Today's column is empty for earlier
-/// months.
-fn csv(month: &str, summary: &Summary) -> String {
+/// months. With `own`, four more columns say which client is the MSP's own
+/// company, its free seats, and, on the Total line, the other clients' seats
+/// and how many it takes.
+fn csv(month: &str, summary: &Summary, own: Option<&OwnCompanyReport>) -> String {
     let through = day_text(summary.through);
     let days = summary.days_in_month;
     let today = |t: Option<i64>| t.map(|n| n.to_string()).unwrap_or_default();
-    let mut out = String::from("\u{feff}Month,Through,Client,Seat-days,Days in month,Prorated seats,Peak,Today\r\n");
+    let seats = |seat_days| hundredths_text(summary.prorated(seat_days));
+    let mut out = String::from("\u{feff}Month,Through,Client,Seat-days,Days in month,Prorated seats,Peak,Today");
+    if own.is_some() {
+        out.push_str(",Own company,Free seats,Other clients' seats,Seats needed");
+    }
+    out.push_str("\r\n");
     for line in &summary.lines {
         let _ = write!(
             out,
-            "{month},{through},{},{},{days},{},{},{}\r\n",
+            "{month},{through},{},{},{days},{},{},{}",
             csv_field(&line.name),
             line.seat_days,
-            hundredths_text(summary.prorated(line.seat_days)),
+            seats(line.seat_days),
             line.most,
             today(line.today),
         );
+        if let Some(own) = own {
+            if own.counts && own.company.as_ref() == Some(&line.id) {
+                let _ = write!(out, ",yes,{},,", seats(own.free));
+            } else if line.marked_on.is_empty() {
+                out.push_str(",,,,");
+            } else {
+                out.push_str(",part of the month,,,");
+            }
+        }
+        out.push_str("\r\n");
     }
     let _ = write!(
         out,
-        "{month},{through},Total,{},{days},{},{},{}\r\n",
+        "{month},{through},Total,{},{days},{},{},{}",
         summary.seat_days(),
-        hundredths_text(summary.prorated(summary.seat_days())),
+        seats(summary.seat_days()),
         summary.most(),
         today(summary.today()),
     );
+    if let Some(own) = own {
+        let _ = write!(out, ",,{},{},{}", seats(own.free), seats(own.others), own.terms.seats);
+    }
+    out.push_str("\r\n");
     out
 }
 
@@ -547,7 +840,9 @@ enum SeatsAnswer {
 /// A month's seats by client: each client's seat-days, its prorated seats
 /// (seat-days over the days in the month, two decimals), its peak (most on
 /// any day), and today's (this month only), with totals, and the months
-/// there are figures for. `format=csv` gives the same as a CSV file.
+/// there are figures for. `format=csv` gives the same as a CSV file. Where
+/// plans are enforced and MSP_OWN_COMPANY_SEATS isn't 0, both say what the
+/// month comes to for the MSP's own company.
 #[get("/keykeeper/msp/<msp_id>/seats?<month>&<format>")]
 async fn seats(
     msp_id: MspId,
@@ -589,9 +884,24 @@ async fn seats(
     let summary = summarize(first, &rows, &now, is_this_month.then_some(today));
     let month_name = month_text(first);
 
+    let own = match OwnCompanyTerms::from_config() {
+        Some(terms) => {
+            let whose = PlanOwner::Msp(msp_id.clone());
+            let rule = OwnCompanyRule::new(terms, MspOwnCompany::msp_made_at(&msp_id, &conn).await?, first);
+            let free_until = Plan::find(&whose, &conn).await?.and_then(|plan| plan.free_until);
+            let invoice = if is_this_month {
+                None
+            } else {
+                PlanInvoice::find(&whose, &month_name, &conn).await?
+            };
+            Some(OwnCompanyReport::new(&summary, rule, free_until, invoice.as_ref(), is_this_month))
+        }
+        None => None,
+    };
+
     if as_csv {
         return Ok(SeatsAnswer::Csv(Csv {
-            body: csv(&month_name, &summary),
+            body: csv(&month_name, &summary, own.as_ref()),
             filename: format!("seats-{month_name}.csv"),
         }));
     }
@@ -610,7 +920,7 @@ async fn seats(
         .lines
         .iter()
         .map(|line| {
-            json!({
+            let mut client = json!({
                 "id": line.id,
                 "name": line.name,
                 "current": line.current,
@@ -618,10 +928,14 @@ async fn seats(
                 "prorated": prorated(line.seat_days),
                 "most": line.most,
                 "today": line.today,
-            })
+            });
+            if let Some(own) = own.as_ref().filter(|_| is_this_month && line.current) {
+                client["markCounts"] = own.can_count.contains(line.id.as_ref()).into();
+            }
+            client
         })
         .collect();
-    Ok(SeatsAnswer::Json(Json(json!({
+    let mut answer = json!({
         "month": month_name,
         "thisMonth": is_this_month,
         "months": months.into_iter().rev().collect::<Vec<_>>(),
@@ -634,7 +948,11 @@ async fn seats(
             "most": summary.most(),
             "today": if is_this_month { Some(summary.today().unwrap_or(0)) } else { None },
         },
-    }))))
+    });
+    if let Some(own) = &own {
+        answer["ownCompany"] = own.to_json(&summary);
+    }
+    Ok(SeatsAnswer::Json(Json(answer)))
 }
 
 #[cfg(test)]
@@ -709,6 +1027,7 @@ mod tests {
             day: day.to_owned(),
             seats,
             org_name: name.to_owned(),
+            own_company: false,
         })
     }
 
@@ -722,6 +1041,7 @@ mod tests {
             org: OrganizationId::from(org.to_owned()),
             name: name.to_owned(),
             seats,
+            own_company: false,
         }
     }
 
@@ -858,6 +1178,8 @@ mod tests {
                     most: 5,
                     today: None,
                     by_day: [vec![3, 5, 4], vec![0; 28]].concat(),
+                    read_on: ["2026-10-01", "2026-10-02", "2026-10-03"].map(str::to_owned).into(),
+                    marked_on: BTreeSet::new(),
                 },
                 Line {
                     id: OrganizationId::from("b".to_owned()),
@@ -867,6 +1189,8 @@ mod tests {
                     most: 2,
                     today: None,
                     by_day: [vec![2], vec![0; 30]].concat(),
+                    read_on: ["2026-10-01"].map(str::to_owned).into(),
+                    marked_on: BTreeSet::new(),
                 },
             ]
         );
@@ -979,7 +1303,7 @@ mod tests {
             rows.extend(readings("b", text, 15, days - 3, 4, "Bolt"));
             rows.extend(readings("b", text, days - 2, days, 3, "Bolt"));
             let report = summarize(first, &rows, &[], None);
-            let invoice = month_to_invoice(text, &rows, None).unwrap();
+            let invoice = month_to_invoice(text, &rows, None, None).unwrap();
             assert_eq!(
                 invoice,
                 InvoiceFigures {
@@ -987,6 +1311,8 @@ mod tests {
                     seat_days: report.seat_days(),
                     free_days: 0,
                     prorated: report.prorated(report.seat_days()),
+                    own_free_seat_days: 0,
+                    pool: report.prorated(report.seat_days()),
                 },
                 "{text}"
             );
@@ -1001,10 +1327,10 @@ mod tests {
         rows.extend(readings("a", "2026-11", 12, 30, 11, "Acme"));
         rows.extend(readings("b", "2026-11", 15, 27, 4, "Bolt"));
         rows.extend(readings("b", "2026-11", 28, 30, 3, "Bolt"));
-        let invoice = month_to_invoice("2026-11", &rows, None).unwrap();
+        let invoice = month_to_invoice("2026-11", &rows, None, None).unwrap();
         assert_eq!((invoice.seat_days, invoice.prorated), (380, 1267));
         // Not a month.
-        assert_eq!(month_to_invoice("2026-13", &rows, None), None);
+        assert_eq!(month_to_invoice("2026-13", &rows, None, None), None);
     }
 
     #[test]
@@ -1015,10 +1341,10 @@ mod tests {
         // November 2026: ten seats every day, one more from the 20th.
         let mut rows = readings("a", "2026-11", 1, 19, 10, "Acme");
         rows.extend(readings("a", "2026-11", 20, 30, 11, "Acme"));
-        let whole = month_to_invoice("2026-11", &rows, None).unwrap();
+        let whole = month_to_invoice("2026-11", &rows, None, None).unwrap();
         assert_eq!((whole.seat_days, whole.free_days, whole.prorated), (311, 0, 1037));
         // Free until the 15th at midnight: the 1st to the 14th aren't billed.
-        let from_15th = month_to_invoice("2026-11", &rows, Some(at("2026-11-15", "00:00:00"))).unwrap();
+        let from_15th = month_to_invoice("2026-11", &rows, Some(at("2026-11-15", "00:00:00")), None).unwrap();
         assert_eq!(
             from_15th,
             InvoiceFigures {
@@ -1027,19 +1353,21 @@ mod tests {
                 free_days: 14,
                 // 171 over all 30 days: 5.70.
                 prorated: 570,
+                own_free_seat_days: 0,
+                pool: 570,
             }
         );
         // A free period that ends partway through the 15th leaves the 15th free.
-        let after_15th = month_to_invoice("2026-11", &rows, Some(at("2026-11-15", "09:30:00"))).unwrap();
+        let after_15th = month_to_invoice("2026-11", &rows, Some(at("2026-11-15", "09:30:00")), None).unwrap();
         assert_eq!((after_15th.seat_days, after_15th.free_days), (4 * 10 + 11 * 11, 15));
         // Free until before the month, or after it.
-        assert_eq!(month_to_invoice("2026-11", &rows, Some(at("2026-10-20", "12:00:00"))).unwrap(), whole);
-        let all_free = month_to_invoice("2026-11", &rows, Some(at("2026-12-01", "00:00:00"))).unwrap();
+        assert_eq!(month_to_invoice("2026-11", &rows, Some(at("2026-10-20", "12:00:00")), None).unwrap(), whole);
+        let all_free = month_to_invoice("2026-11", &rows, Some(at("2026-12-01", "00:00:00")), None).unwrap();
         assert_eq!((all_free.seat_days, all_free.free_days, all_free.prorated), (0, 30, 0));
-        let later = month_to_invoice("2026-11", &rows, Some(at("2027-05-01", "00:00:00"))).unwrap();
+        let later = month_to_invoice("2026-11", &rows, Some(at("2027-05-01", "00:00:00")), None).unwrap();
         assert_eq!((later.seat_days, later.free_days), (0, 30));
         // Its first day free.
-        let first_day = month_to_invoice("2026-11", &rows, Some(at("2026-11-01", "00:00:01"))).unwrap();
+        let first_day = month_to_invoice("2026-11", &rows, Some(at("2026-11-01", "00:00:01")), None).unwrap();
         assert_eq!((first_day.seat_days, first_day.free_days), (301, 1));
     }
 
@@ -1065,7 +1393,7 @@ mod tests {
         ];
         let summary = summarize(month("2026-10"), &rows, &[], None);
         assert_eq!(
-            csv("2026-10", &summary),
+            csv("2026-10", &summary, None),
             "\u{feff}Month,Through,Client,Seat-days,Days in month,Prorated seats,Peak,Today\r\n\
              2026-10,2026-10-31,Acme,8,31,0.26,5,\r\n\
              2026-10,2026-10-31,\"Bolt, Inc\",2,31,0.06,2,\r\n\
@@ -1073,10 +1401,270 @@ mod tests {
         );
         let summary = summarize(month("2026-11"), &[], &[now("a", "Acme", 3)], Some(day("2026-11-06")));
         assert_eq!(
-            csv("2026-11", &summary),
+            csv("2026-11", &summary, None),
             "\u{feff}Month,Through,Client,Seat-days,Days in month,Prorated seats,Peak,Today\r\n\
              2026-11,2026-11-06,Acme,3,30,0.10,3,3\r\n\
              2026-11,2026-11-06,Total,3,30,0.10,3,3\r\n"
         );
+    }
+
+    // An MSP's own company (DESIGN.md, "An MSP's own company"). What a month
+    // is billed is tested on a database in src/keykeeper_billing/invoices.rs.
+
+    /// 50 seats, and one free for every five of them, for an MSP that wasn't
+    /// made in the month.
+    fn rule() -> OwnCompanyRule {
+        OwnCompanyRule {
+            terms: OwnCompanyTerms::new(true, 50, 5).unwrap(),
+            new_msp: false,
+        }
+    }
+
+    fn marked(mut rows: Vec<DayReading>) -> Vec<DayReading> {
+        for row in &mut rows {
+            row.own_company = true;
+        }
+        rows
+    }
+
+    fn marked_now(org: &str, name: &str, seats: i64) -> Reading {
+        Reading {
+            own_company: true,
+            ..now(org, name, seats)
+        }
+    }
+
+    fn can_count(report: &OwnCompanyReport) -> Vec<&str> {
+        report.can_count.iter().map(String::as_str).collect()
+    }
+
+    #[rocket::async_test]
+    async fn each_reading_records_the_mark_then_and_only_todays_can_change() {
+        use crate::db::models::{Msp, MspClient, Organization};
+        let conn = DbPool::for_test().await;
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let mut clients = Vec::new();
+        for name in ["Acme", "Northwind"] {
+            let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+            org.save(&conn).await.unwrap();
+            MspClient {
+                org_uuid: org.uuid.clone(),
+                msp_uuid: msp.uuid.clone(),
+                created_at: Utc::now().naive_utc(),
+                preset: None,
+                enrollment_token: None,
+                enrollment_token_created_at: None,
+                everyone_collection: None,
+                templates_collection: None,
+                enrollment_secret: None,
+                enrollment_token_hash: None,
+                client_seal: None,
+                joined_with_code: false,
+            }
+            .insert(&conn)
+            .await
+            .unwrap();
+            clients.push(org);
+        }
+        let (acme, northwind) = (&clients[0], &clients[1]);
+        // The reading as the daily job takes it, on a day of the test's.
+        record_msp(&msp.uuid, "2026-11-01", &conn).await.unwrap();
+        MspOwnCompany::set(&msp.uuid, Some(&northwind.uuid), &conn).await.unwrap();
+        record_msp(&msp.uuid, "2026-11-02", &conn).await.unwrap();
+        record_msp(&msp.uuid, "2026-11-03", &conn).await.unwrap();
+        // A later reading the same day replaces the day's, mark and all.
+        MspOwnCompany::set(&msp.uuid, Some(&acme.uuid), &conn).await.unwrap();
+        record_msp(&msp.uuid, "2026-11-03", &conn).await.unwrap();
+        MspOwnCompany::set(&msp.uuid, None, &conn).await.unwrap();
+        record_msp(&msp.uuid, "2026-11-04", &conn).await.unwrap();
+        let read: Vec<(String, String)> = ClientSeats::find_between(&msp.uuid, "2026-11-01", "2026-12-01", &conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.own_company)
+            .map(|row| (row.day, row.org_name))
+            .collect();
+        assert_eq!(
+            read,
+            vec![("2026-11-02".to_owned(), "Northwind".to_owned()), ("2026-11-03".to_owned(), "Acme".to_owned())]
+        );
+    }
+
+    #[test]
+    fn this_month_says_where_the_others_are_where_theyll_be_and_what_is_free() {
+        // November 10: 60 seats, and 8 of its own marked all month.
+        let mut rows = readings("a", "2026-11", 1, 9, 60, "Acme");
+        rows.extend(marked(readings("n", "2026-11", 1, 9, 8, "Northwind")));
+        let clients = [now("a", "Acme", 60), marked_now("n", "Northwind", 8)];
+        let summary = summarize(month("2026-11"), &rows, &clients, Some(day("2026-11-10")));
+        let report = OwnCompanyReport::new(&summary, rule(), None, None, true);
+        assert_eq!(
+            report.to_json(&summary),
+            json!({
+                "id": "n",
+                "name": "Northwind",
+                "counts": true,
+                "seatsNeeded": 50,
+                "ratio": 5,
+                "freeDays": 0,
+                // 600 seat-days so far, and 1,800 at the end.
+                "otherSeats": 20.0,
+                "otherSeatsExpected": 60.0,
+                "seats": 2.67,
+                "freeSeats": 0.0,
+            })
+        );
+        // It's the only one the month can still count for.
+        assert_eq!(can_count(&report), vec!["n"]);
+
+        // Enough already, with the cap below what its own company has: 1,500
+        // seat-days, so at most 300 free of its 400.
+        let mut rows = readings("a", "2026-11", 1, 9, 150, "Acme");
+        rows.extend(marked(readings("n", "2026-11", 1, 9, 40, "Northwind")));
+        let clients = [now("a", "Acme", 150), marked_now("n", "Northwind", 40)];
+        let summary = summarize(month("2026-11"), &rows, &clients, Some(day("2026-11-10")));
+        let report = OwnCompanyReport::new(&summary, rule(), None, None, true);
+        assert_eq!((report.others, report.own, report.free), (1500, 400, 300));
+        assert_eq!(report.others_expected, Some(4500));
+
+        // Free until the 21st: nothing counts yet, and then ten days will.
+        let free_until = day("2026-11-21").and_hms_opt(0, 0, 0);
+        let report = OwnCompanyReport::new(&summary, rule(), free_until, None, true);
+        assert_eq!((report.free_days, report.others, report.own, report.free), (20, 0, 0, 0));
+        assert_eq!(report.others_expected, Some(1500));
+        // Free for all of it: none will.
+        let free_until = day("2026-12-05").and_hms_opt(0, 0, 0);
+        let report = OwnCompanyReport::new(&summary, rule(), free_until, None, true);
+        assert_eq!((report.free_days, report.others_expected), (30, Some(0)));
+    }
+
+    #[test]
+    fn this_month_says_whether_it_can_still_count_before_the_mark_changes() {
+        let today = Some(day("2026-11-10"));
+        let new_msp = OwnCompanyRule {
+            new_msp: true,
+            ..rule()
+        };
+        let report = |rows: &[DayReading], clients: &[Reading], rule| {
+            let summary = summarize(month("2026-11"), rows, clients, today);
+            OwnCompanyReport::new(&summary, rule, None, None, true)
+        };
+        let unmarked: Vec<DayReading> =
+            ["a", "n"].iter().flat_map(|org| readings(org, "2026-11", 1, 9, 9, org)).collect();
+
+        // Nobody was marked before today: too late for any client that was
+        // there. In the MSP's first month, not for one added today.
+        let clients = [now("a", "a", 9), now("n", "n", 9), now("new", "new", 9)];
+        let none = report(&unmarked, &clients, rule());
+        assert_eq!((none.company.as_ref(), none.counts, can_count(&none)), (None, false, vec![]));
+        // Nobody's its own company, so everyone's an other client.
+        assert_eq!((none.own, none.others), (0, 2 * 10 * 9 + 9));
+        assert_eq!(can_count(&report(&unmarked, &clients, new_msp)), vec!["new"]);
+
+        // Marked today, too late: it's the one marked now, and doesn't count.
+        let clients = [now("a", "a", 9), marked_now("n", "n", 9)];
+        let late = report(&unmarked, &clients, rule());
+        assert_eq!(late.company.as_deref().map(AsRef::as_ref), Some("n"));
+        assert_eq!((late.counts, late.free, can_count(&late)), (false, 0, vec![]));
+
+        // Marked on every reading, and cleared since: it can still count,
+        // marked again before today's reading. The one marked instead can't.
+        let mut rows = readings("a", "2026-11", 1, 9, 9, "a");
+        rows.extend(marked(readings("n", "2026-11", 1, 9, 9, "n")));
+        for clients in [[now("a", "a", 9), now("n", "n", 9)], [marked_now("a", "a", 9), now("n", "n", 9)]] {
+            let changed = report(&rows, &clients, rule());
+            assert_eq!((changed.counts, can_count(&changed)), (false, vec!["n"]));
+        }
+        // Nor can one added today in the first month, after another was marked.
+        let clients = [now("a", "a", 9), now("n", "n", 9), now("new", "new", 9)];
+        assert_eq!(can_count(&report(&rows, &clients, new_msp)), vec!["n"]);
+
+        // On the month's first day, any client can count, unless one that
+        // left was marked at a reading earlier that day, which stays.
+        let first = |rows: &[DayReading]| {
+            let clients = [marked_now("a", "a", 9), now("n", "n", 9)];
+            let summary = summarize(month("2026-11"), rows, &clients, Some(day("2026-11-01")));
+            let report = OwnCompanyReport::new(&summary, rule(), None, None, true);
+            (report.counts, can_count(&report).into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        // An earlier reading of a client that's still here is replaced.
+        let earlier = marked(readings("n", "2026-11", 1, 1, 9, "n"));
+        assert_eq!(first(&earlier), (true, vec!["a".to_owned(), "n".to_owned()]));
+        let left = marked(readings("gone", "2026-11", 1, 1, 9, "gone"));
+        assert_eq!(first(&left), (false, vec![]));
+    }
+
+    #[test]
+    fn an_earlier_month_says_what_its_invoice_said() {
+        let mut rows = readings("a", "2026-10", 1, 31, 60, "Acme");
+        rows.extend(marked(readings("n", "2026-10", 1, 31, 8, "Northwind")));
+        // The client marked now has nothing to do with it.
+        let clients = [marked_now("a", "Acme", 60), now("n", "Northwind", 8)];
+        let summary = summarize(month("2026-10"), &rows, &clients, None);
+        let report = OwnCompanyReport::new(&summary, rule(), None, None, false);
+        assert_eq!(report.company.as_deref().map(AsRef::as_ref), Some("n"));
+        assert_eq!((report.counts, report.others, report.own, report.free), (true, 1860, 248, 248));
+        assert_eq!((report.others_expected, can_count(&report)), (None, vec![]));
+
+        // Its invoice was made with other settings, and its first day free.
+        let mut invoice = PlanInvoice {
+            uuid: "row".to_owned(),
+            org_uuid: None,
+            msp_uuid: Some("msp".to_owned().into()),
+            month: "2026-10".to_owned(),
+            plan: "msp".to_owned(),
+            seat_days: 2040 - 100,
+            free_days: 1,
+            days_in_month: 31,
+            prorated: 6258,
+            price_cents: 150,
+            amount_cents: 9387,
+            currency: "usd".to_owned(),
+            provider: "standin".to_owned(),
+            provider_customer: "cus_1".to_owned(),
+            provider_invoice: None,
+            created_at: day("2026-11-01").and_hms_opt(0, 35, 0).unwrap(),
+            sent_at: None,
+            own_free_seat_days: 100,
+        };
+        let report = OwnCompanyReport::new(&summary, rule(), None, Some(&invoice), false);
+        assert_eq!((report.free_days, report.others, report.own, report.free), (1, 1800, 240, 100));
+        invoice.own_free_seat_days = 0;
+        let report = OwnCompanyReport::new(&summary, rule(), None, Some(&invoice), false);
+        assert_eq!((report.counts, report.free), (true, 0));
+    }
+
+    #[test]
+    fn the_csv_says_which_is_its_own_company_only_where_this_is_on() {
+        let mut rows = readings("a", "2026-11", 1, 30, 60, "Acme");
+        rows.extend(marked(readings("n", "2026-11", 1, 30, 8, "Northwind")));
+        let summary = summarize(month("2026-11"), &rows, &[], None);
+        let report = OwnCompanyReport::new(&summary, rule(), None, None, false);
+        assert_eq!(
+            csv("2026-11", &summary, Some(&report)),
+            "\u{feff}Month,Through,Client,Seat-days,Days in month,Prorated seats,Peak,Today,Own company,Free seats,Other clients' seats,Seats needed\r\n\
+             2026-11,2026-11-30,Acme,1800,30,60.00,60,,,,,\r\n\
+             2026-11,2026-11-30,Northwind,240,30,8.00,8,,yes,8.00,,\r\n\
+             2026-11,2026-11-30,Total,2040,30,68.00,68,,,8.00,60.00,50\r\n"
+        );
+        // Marked for part of the month: it doesn't count, and it's one of the
+        // clients a month with no own company has.
+        rows[30].own_company = false;
+        let summary = summarize(month("2026-11"), &rows, &[], None);
+        let report = OwnCompanyReport::new(&summary, rule(), None, None, false);
+        assert_eq!(
+            csv("2026-11", &summary, Some(&report)).lines().skip(1).collect::<Vec<_>>(),
+            vec![
+                "2026-11,2026-11-30,Acme,1800,30,60.00,60,,,,,",
+                "2026-11,2026-11-30,Northwind,240,30,8.00,8,,part of the month,,,",
+                "2026-11,2026-11-30,Total,2040,30,68.00,68,,,0.00,68.00,50",
+            ]
+        );
+        // Off, the file doesn't mention it, whatever the readings say.
+        assert!(csv("2026-11", &summary, None).starts_with(
+            "\u{feff}Month,Through,Client,Seat-days,Days in month,Prorated seats,Peak,Today\r\n\
+             2026-11,2026-11-30,Acme,1800,30,60.00,60,\r\n"
+        ));
     }
 }

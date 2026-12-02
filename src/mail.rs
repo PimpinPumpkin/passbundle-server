@@ -1017,14 +1017,19 @@ async fn send_email(address: &str, subject: &str, body_html: String, body_text: 
         MultiPart::alternative_plain_html(body_text, body_html)
     };
 
-    let email = Message::builder()
+    let email = build_message(smtp_from, address, subject, body)?;
+
+    send_with_selected_transport(email).await
+}
+
+// Keykeeper: apart from sending, so the tests can read who a message goes to and what's in it.
+fn build_message(smtp_from: Address, address: &str, subject: &str, body: MultiPart) -> Result<Message, Error> {
+    Ok(Message::builder()
         .message_id(Some(format!("<{}@{}>", crate::util::get_uuid(), smtp_from.domain())))
         .to(Mailbox::new(None, Address::from_str(address)?))
         .from(Mailbox::new(Some(CONFIG.smtp_from_name()), smtp_from))
         .subject(subject)
-        .multipart(body)?;
-
-    send_with_selected_transport(email).await
+        .multipart(body)?)
 }
 
 #[cfg(test)]
@@ -1053,6 +1058,44 @@ mod tests {
         }
         assert!(text.contains("You have been invited to join the *Harbor Dental* organization."), "{text}");
         assert!(text.contains(&format!("Click here to join: {url}")), "{text}");
+    }
+
+    fn message_to(address: &str, subject: &str, text: &str) -> Message {
+        let body = MultiPart::alternative_plain_html(text.to_owned(), format!("<p>{text}</p>"));
+        build_message("no-reply@example.test".parse().unwrap(), address, subject, body).unwrap()
+    }
+
+    /// The server takes an address with a quoted local part, to sign up with
+    /// or to invite. Without its quotes it can be someone else's address, so
+    /// the email must go to it exactly as written. lettre before 0.11.24 sent
+    /// it to the address without them (RUSTSEC-2026-0563).
+    #[test]
+    fn email_to_a_quoted_address_goes_to_exactly_that_address() {
+        for address in [r#""dana "@example.com"#, r#""dana"@example.com"#, r#""da\na"@example.com"#, "dana@example.com"]
+        {
+            assert!(crate::util::is_valid_email(address), "{address}");
+            let message = message_to(address, "Verify your email", "Hello");
+            let to: Vec<String> = message.envelope().to().iter().map(ToString::to_string).collect();
+            assert_eq!(to, [address]);
+        }
+    }
+
+    /// A name or a password hint can have a bare carriage return in it, which
+    /// some mail servers take as the end of a line. Sent as it is, a line
+    /// with only a dot after one could end the message early, and what
+    /// follows could be read as commands. email-encoding before 0.4.3, which
+    /// lettre encodes messages with, left it as it was (RUSTSEC-2026-0561).
+    #[test]
+    fn a_bare_carriage_return_never_reaches_the_mail_server() {
+        let name = "Harbor\r.\rMAIL FROM:<a@example.com>\r\nDental\n.\nNorth";
+        let message = message_to("dana@example.com", &format!("Join {name}"), &format!("Join {name}")).formatted();
+        for (i, byte) in message.iter().enumerate() {
+            match byte {
+                b'\r' => assert_eq!(message.get(i + 1), Some(&b'\n'), "a bare carriage return at {i}"),
+                b'\n' => assert_eq!(i.checked_sub(1).map(|i| message[i]), Some(b'\r'), "a bare line feed at {i}"),
+                _ => {}
+            }
+        }
     }
 
     /// Where a new device's sign-in comes from, in its emails: the place

@@ -22,6 +22,7 @@ mod keykeeper_joining;
 mod keykeeper_member_health;
 mod keykeeper_msp;
 mod keykeeper_msp_link;
+mod keykeeper_msp_own_company;
 pub mod keykeeper_msp_seats;
 mod keykeeper_new_device;
 mod keykeeper_offboarding;
@@ -104,6 +105,7 @@ pub use self::keykeeper_msp_link::{
     MAX_OPEN_LINK_CODES, MspLinkCode, begin_write, commit as commit_write, find_link_code, rollback as rollback_write,
     shown_link_code,
 };
+pub use self::keykeeper_msp_own_company::MspOwnCompany;
 pub use self::keykeeper_msp_seats::ClientSeats;
 pub use self::keykeeper_new_device::{KnownDeviceToken, NewDeviceCheck};
 pub use self::keykeeper_offboarding::RemovedMember;

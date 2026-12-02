@@ -41,7 +41,9 @@
 //   metadata. Stripe keeps an idempotency key about a day, so before making
 //   either the adapter looks for one it made with the key (`GET
 //   /v1/invoices`, `GET /v1/invoiceitems?pending=true`): asked again a week
-//   later, it still finds the first.
+//   later, it still finds the first. A month with an MSP's own company's
+//   free seats has a second item, at zero, made and looked for the same way
+//   with a key of its own, and the invoice is made once both are there.
 // - Standing for a pool, by DESIGN.md's table (`read_pool`): once a setup
 //   has completed (`GET /v1/checkout/sessions`), a default card and no unpaid
 //   invoice is good with no end, and an unpaid invoice of the server's is
@@ -88,6 +90,11 @@ const MAX_PAGES: usize = 5;
 /// The metadata on an invoice and its item that says which of the server's
 /// invoices it is: the key it was made with.
 const INVOICE_KEY: &str = "invoice";
+
+/// The metadata on an invoice item after a month's first that says which
+/// line it is, counting from 1. The first has none, as before there was a
+/// second.
+const LINE: &str = "line";
 
 /// Made the first time Stripe is asked something. It follows no redirect, so
 /// the key goes nowhere but the address it was set for, and gives up on a
@@ -342,10 +349,11 @@ impl Stripe {
         call
     }
 
-    /// `POST /v1/invoiceitems`: the month's one line, its amount in cents, its
-    /// description, and the month as its period, for the next invoice made
-    /// for `customer`. None for a month that isn't `YYYY-MM`.
-    fn invoice_item(customer: &str, month: &str, line: &InvoiceLine, key: &str) -> Option<Call> {
+    /// `POST /v1/invoiceitems`: line `number` of the month's (from 1), its
+    /// amount in cents, its description, and the month as its period, for the
+    /// next invoice made for `customer`. None for a month that isn't
+    /// `YYYY-MM`.
+    fn invoice_item(customer: &str, month: &str, number: usize, line: &InvoiceLine, key: &str) -> Option<Call> {
         let (start, end) = month_period(month)?;
         let mut call = Call::new(Method::POST, &["v1", "invoiceitems"], "making an invoice item");
         call.form = vec![
@@ -359,6 +367,10 @@ impl Stripe {
             ("metadata[month]", month.to_owned()),
         ];
         call.idempotency = Some(format!("{key}-item"));
+        if number > 1 {
+            call.form.push(("metadata[line]", number.to_string()));
+            call.idempotency = Some(format!("{key}-item-{number}"));
+        }
         Some(call)
     }
 
@@ -687,6 +699,15 @@ impl Listed for ItemRead {
     }
 }
 
+impl ItemRead {
+    /// Whether it's line `number` (from 1) of the server's invoice made with
+    /// `key`. An item that doesn't say which line it is is the first.
+    fn is_line(&self, key: &str, number: usize) -> bool {
+        let text = |name| self.metadata.get(name).and_then(Value::as_str);
+        text(INVOICE_KEY) == Some(key) && text(LINE).unwrap_or("1") == number.to_string()
+    }
+}
+
 /// A pool's standing, as `plan`, by DESIGN.md's table, from whether it has a
 /// default card for invoices and its invoices: an unpaid invoice of the
 /// server's (open, or marked uncollectible, after a payment was tried) is
@@ -1006,8 +1027,8 @@ impl Provider for Stripe {
     }
 
     /// The month's invoice, made once whatever happens: the invoice made
-    /// with `key` if there's one, or else the invoice item made with it (or
-    /// a new one), then the invoice that takes it, each sent with an
+    /// with `key` if there's one, or else each line's invoice item made with
+    /// it (or a new one), then the invoice that takes them, each sent with an
     /// idempotency key from `key`.
     async fn invoice(
         &self,
@@ -1016,17 +1037,20 @@ impl Provider for Stripe {
         lines: &[InvoiceLine],
         key: &str,
     ) -> Result<String, Unreachable> {
-        let [line] = lines else {
-            warn!("A month's invoice through Stripe has one line, and was asked for {}.", lines.len());
+        if lines.is_empty() {
+            warn!("A month's invoice through Stripe has at least one line, and was asked for none.");
             return Err(Unreachable);
-        };
+        }
         let invoices: Vec<InvoiceRead> = self.all(|after| Self::invoices(customer, after)).await?;
         if let Some(made) = invoices.iter().find(|invoice| invoice.key() == Some(key)) {
             return Ok(made.id.clone());
         }
         let items: Vec<ItemRead> = self.all(|after| Self::pending_items(customer, after)).await?;
-        if !items.iter().any(|item| item.metadata.get(INVOICE_KEY).and_then(Value::as_str) == Some(key)) {
-            let call = Self::invoice_item(customer, month, line, key).ok_or(Unreachable)?;
+        for (number, line) in (1..).zip(lines) {
+            if items.iter().any(|item| item.is_line(key, number)) {
+                continue;
+            }
+            let call = Self::invoice_item(customer, month, number, line, key).ok_or(Unreachable)?;
             let item: Made = self.send(&call).await?;
             if !plain_id(&item.id) {
                 return Err(Unreachable);
@@ -1287,7 +1311,7 @@ mod tests {
             description: "MSP seat pool, November 2026: 311 seat-days".to_owned(),
             amount_cents: 1556,
         };
-        let item = Stripe::invoice_item("cus_9", "2026-11", &line, key).unwrap();
+        let item = Stripe::invoice_item("cus_9", "2026-11", 1, &line, key).unwrap();
         assert_eq!((item.method.clone(), item.path.join("/")), (Method::POST, "v1/invoiceitems".to_owned()));
         assert_eq!(
             item.form,
@@ -1304,7 +1328,29 @@ mod tests {
             ]
         );
         assert_eq!(item.idempotency.as_deref(), Some(&*format!("{key}-item")));
-        assert!(Stripe::invoice_item("cus_9", "2026-13", &line, key).is_none());
+        assert!(Stripe::invoice_item("cus_9", "2026-13", 1, &line, key).is_none());
+        // A second line, at zero, is the same call with its own key and line.
+        let free = InvoiceLine {
+            description: "Your own company, November 2026: 60 seat-days".to_owned(),
+            amount_cents: 0,
+        };
+        let second = Stripe::invoice_item("cus_9", "2026-11", 2, &free, key).unwrap();
+        let mut expected = item.form.clone();
+        expected[1].1 = "0".to_owned();
+        expected[3].1.clone_from(&free.description);
+        expected.push(("metadata[line]", "2".to_owned()));
+        assert_eq!(second.form, expected);
+        assert_eq!(second.idempotency.as_deref(), Some(&*format!("{key}-item-2")));
+        // Which pending item is which line: one from before there was a
+        // second says nothing, and is the first.
+        let read = |metadata: Value| -> ItemRead {
+            serde_json::from_value(json!({ "id": "ii_1", "metadata": metadata })).unwrap()
+        };
+        let (one, two) = (read(json!({ "invoice": key })), read(json!({ "invoice": key, "line": "2" })));
+        assert!(one.is_line(key, 1) && !one.is_line(key, 2));
+        assert!(two.is_line(key, 2) && !two.is_line(key, 1));
+        assert!(!two.is_line("passbundle-invoice-msp-other-2026-11", 2));
+        assert!(!read(json!({})).is_line(key, 1));
         let invoice = Stripe::new_invoice("cus_9", "2026-11", key);
         assert_eq!((invoice.method.clone(), invoice.path.join("/")), (Method::POST, "v1/invoices".to_owned()));
         assert_eq!(
