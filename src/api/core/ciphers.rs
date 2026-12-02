@@ -21,10 +21,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Archive, Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionCipher,
-            CollectionId, EventType, Favorite, Folder, FolderCipher, FolderId, History, ItemSave, KeyId,
-            MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId,
-            RepromptType, Send, User, UserId, encrypted_size,
+            Archive, Attachment, AttachmentId, Cipher, CipherId, Collection, CollectionCipher, CollectionId, EventType,
+            Favorite, Folder, FolderCipher, FolderId, History, ItemSave, KeyId, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY,
+            Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, User, UserId,
+            encrypted_size,
             keykeeper_folder_permissions::{Access, Grid, collections_of},
         },
     },
@@ -33,7 +33,7 @@ use crate::{
 
 use super::{
     folders::FolderData,
-    keykeeper_whole_saves::{ArchiveChange, Import, PreparedItem},
+    keykeeper_whole_saves::{ArchiveChange, Import, PreparedItem, save_items},
     sends::SIZE_525_MB,
 };
 
@@ -350,7 +350,7 @@ async fn post_ciphers_admin(data: Json<ShareCipherData>, headers: Headers, conn:
 /// user- or org-owned). When cloning a cipher to a user-owned cipher,
 /// `organizationId` is null.
 #[post("/ciphers/create", data = "<data>")]
-async fn post_ciphers_create(
+pub(super) async fn post_ciphers_create(
     data: Json<ShareCipherData>,
     headers: Headers,
     conn: DbConn,
@@ -365,11 +365,18 @@ async fn post_ciphers_create(
     // This check is usually only needed in update_cipher_from_data(), but we
     // need it here as well to avoid creating an empty cipher in the call to
     // cipher.save() below.
+    // Keykeeper: nothing is saved before the item is, whole (below), but it's
+    // still refused here first, with the same message.
     enforce_personal_ownership_policy(Some(&data.cipher), &headers, &conn).await?;
 
+    // Keykeeper: the new item is saved once everything is checked, with its
+    // links to its shared folders, in one transaction, or not at all
+    // (DESIGN.md, "Saving an item: everything or nothing"). Upstream saved an
+    // empty item first and deleted it if the rest failed, so when the delete
+    // failed too, it left an item no app could open, which kept its owner from
+    // changing their key.
     let mut cipher = Cipher::new(data.cipher.r#type, data.cipher.name.clone());
     cipher.user_uuid = Some(headers.user.uuid.clone());
-    cipher.save(&conn).await?;
 
     // When cloning a cipher, the Bitwarden clients seem to set this field
     // based on the cipher being cloned (when creating a new cipher, it's set
@@ -379,11 +386,8 @@ async fn post_ciphers_create(
     // or otherwise), we can just ignore this field entirely.
     data.cipher.last_known_revision_date = None;
 
-    let res = share_cipher_by_uuid(&cipher.uuid, data, &headers, &conn, &nt, None, ItemSave::New).await;
-    if res.is_err() {
-        cipher.delete(&conn).await?;
-    }
-    res
+    let cipher = share_cipher(cipher, data, &headers, &conn, &nt, ItemSave::New).await?;
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
 
 /// Called when creating a new user-owned cipher.
@@ -437,10 +441,11 @@ async fn enforce_personal_ownership_policy(data: Option<&CipherData>, headers: &
 // what it checks before it changes anything stored (`check_cipher_data`),
 // the attachments it changes (`changed_attachments`), and the changes to the
 // item's fields, with their checks (`set_cipher_data`). Below them,
-// `update_cipher_from_data` saves one item with them, and
-// `prepare_cipher_from_data` readies one that's saved in one transaction with
-// others: an import's, or a key change's (DESIGN.md, "Key changes and
-// imports: everything or nothing").
+// `prepare_item` readies an item with them, which is saved in one transaction
+// (keykeeper_whole_saves): by itself (`update_cipher_from_data`), with the
+// others of a bulk move, or with an import's or a key change's
+// (`prepare_cipher_from_data`). See DESIGN.md, "Key changes and imports:
+// everything or nothing" and "Saving an item: everything or nothing".
 
 // Keykeeper: `save` says what the save does to the item's history
 // (keykeeper_cipher_versions): a new item, an edit of an existing one, or the
@@ -677,39 +682,59 @@ fn set_cipher_data(cipher: &mut Cipher, data: CipherData, save: &ItemSave) -> Em
     Ok(())
 }
 
-// Keykeeper: an item ready to be saved in one transaction with others
-// (keykeeper_whole_saves): checked and changed as `update_cipher_from_data`
-// checks and changes the one item it saves, with nothing saved. It sends no
-// updates, as an import and a key change never do.
-pub(super) async fn prepare_cipher_from_data(
+// Keykeeper: an item checked and changed as `update_cipher_from_data` checks
+// and changes it, in upstream's order, with nothing saved: whether it's
+// moving into an organization (or is a new item of one), and the item with
+// everything its save writes. `ut` is the update the save sends, which
+// decides some checks, as upstream's did.
+async fn prepare_item(
     mut cipher: Cipher,
     mut data: CipherData,
     headers: &Headers,
     shared_to_collections: Option<&[CollectionId]>,
     conn: &DbConn,
+    ut: &UpdateType,
     save: ItemSave,
-) -> ApiResult<PreparedItem> {
-    let (_, history) =
-        check_cipher_data(&mut cipher, &data, headers, shared_to_collections, conn, &UpdateType::None, &save).await?;
+) -> ApiResult<(bool, PreparedItem)> {
+    let (transfer_cipher, history) =
+        check_cipher_data(&mut cipher, &data, headers, shared_to_collections, conn, ut, &save).await?;
     let attachments = changed_attachments(&cipher, data.attachments2.take(), conn, &save).await?;
     let (folder, favorite) = (data.folder_id.take(), data.favorite);
     let archived = ArchiveChange::of(data.archived_date.take());
     set_cipher_data(&mut cipher, data, &save)?;
-    Ok(PreparedItem {
-        cipher,
-        history,
-        attachments,
-        folder,
-        favorite,
-        archived,
-        collections: Vec::new(),
-    })
+    Ok((
+        transfer_cipher,
+        PreparedItem {
+            cipher,
+            history,
+            attachments,
+            folder,
+            favorite,
+            archived,
+            collections: Vec::new(),
+        },
+    ))
+}
+
+// Keykeeper: an item ready to be saved in one transaction with an import's or
+// a key change's others (keykeeper_whole_saves), checked and changed as
+// `prepare_item` does. It sends no updates, as an import and a key change
+// never do.
+pub(super) async fn prepare_cipher_from_data(
+    cipher: Cipher,
+    data: CipherData,
+    headers: &Headers,
+    shared_to_collections: Option<&[CollectionId]>,
+    conn: &DbConn,
+    save: ItemSave,
+) -> ApiResult<PreparedItem> {
+    Ok(prepare_item(cipher, data, headers, shared_to_collections, conn, &UpdateType::None, save).await?.1)
 }
 
 #[expect(clippy::too_many_arguments, reason = "Upstream's arguments, plus what the save does to history")]
 pub async fn update_cipher_from_data(
     cipher: &mut Cipher,
-    mut data: CipherData,
+    data: CipherData,
     headers: &Headers,
     shared_to_collections: Option<Vec<CollectionId>>,
     conn: &DbConn,
@@ -717,25 +742,44 @@ pub async fn update_cipher_from_data(
     ut: UpdateType,
     save: ItemSave,
 ) -> EmptyResult {
-    // Keykeeper: upstream's checks and changes, in its order (above).
-    let (transfer_cipher, history) =
-        check_cipher_data(cipher, &data, headers, shared_to_collections.as_deref(), conn, &ut, &save).await?;
-    for attachment in changed_attachments(cipher, data.attachments2.take(), conn, &save).await? {
-        attachment.save(conn).await?;
-    }
-    let (folder_id, favorite, archived_date) = (data.folder_id.take(), data.favorite, data.archived_date.take());
-    set_cipher_data(cipher, data, &save)?;
+    // Keykeeper: upstream's checks and changes, in its order (above), and then
+    // the item, its files' names and keys, its history, its folder, favorite,
+    // and archived date, and its links to the shared folders it's put in,
+    // saved in one transaction, or nothing. Upstream saved the files before it
+    // checked the rest, and linked the shared folders before that (DESIGN.md,
+    // "Saving an item: everything or nothing").
+    let (transfer_cipher, mut item) =
+        prepare_item(cipher.clone(), data, headers, shared_to_collections.as_deref(), conn, &ut, save).await?;
+    item.collections = shared_to_collections.clone().unwrap_or_default();
+    let into = item.cipher.organization_uuid.clone().filter(|_| transfer_cipher);
+    let now = Utc::now().naive_utc();
+    item.cipher.updated_at = now;
+    let saved = item.cipher.clone();
+    save_items(vec![item], &headers.user.uuid, into.into_iter().collect(), now, conn).await?;
+    *cipher = saved;
+    told_of_save(cipher, transfer_cipher, headers, shared_to_collections, conn, nt, ut).await;
+    Ok(())
+}
 
-    // Keykeeper: the item saved together with its history, in one transaction.
-    CipherVersion::save_item(cipher, history, &headers.user.uuid, conn).await?;
-    cipher.move_to_folder(folder_id, &headers.user.uuid, conn).await?;
-    cipher.set_favorite(favorite, &headers.user.uuid, conn).await?;
-
-    match ArchiveChange::of(archived_date) {
-        ArchiveChange::Archive(dt) => cipher.set_archived_at(dt, &headers.user.uuid, conn).await?,
-        ArchiveChange::Keep => {}
-        ArchiveChange::Unarchive => cipher.unarchive(&headers.user.uuid, conn).await?,
+// Keykeeper: what a save of an item tells others, once it's saved, and not if
+// it isn't: the revision dates of everyone upstream's writes moved them for
+// (the members of each shared folder it's put in, everyone who reaches the
+// item, and the saver), then the organization's event and the notification,
+// as upstream sent them.
+async fn told_of_save(
+    cipher: &Cipher,
+    transfer_cipher: bool,
+    headers: &Headers,
+    shared_to_collections: Option<Vec<CollectionId>>,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+    ut: UpdateType,
+) {
+    for collection in shared_to_collections.iter().flatten() {
+        CollectionCipher::update_users_revision(collection, conn).await;
     }
+    let reached = cipher.update_users_revision(conn).await;
+    User::update_uuid_revision(&headers.user.uuid, conn).await;
 
     if ut != UpdateType::None {
         // Only log events for organizational ciphers
@@ -749,17 +793,8 @@ pub async fn update_cipher_from_data(
             log_event(event_type, &cipher.uuid, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
                 .await;
         }
-        nt.send_cipher_update(
-            ut,
-            cipher,
-            &cipher.update_users_revision(conn).await,
-            &headers.device,
-            shared_to_collections,
-            conn,
-        )
-        .await;
+        nt.send_cipher_update(ut, cipher, &reached, &headers.device, shared_to_collections, conn).await;
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1211,7 +1246,7 @@ async fn post_collections_admin(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ShareCipherData {
+pub(super) struct ShareCipherData {
     #[serde(alias = "Cipher")]
     cipher: CipherData,
     #[serde(alias = "CollectionIds")]
@@ -1247,12 +1282,13 @@ async fn put_cipher_share(
         err!("You must select at least one collection.")
     }
 
-    share_cipher_by_uuid(&cipher_id, data, &headers, &conn, &nt, None, ItemSave::Edit).await
+    let cipher = share_cipher_by_uuid(&cipher_id, data, &headers, &conn, &nt).await?;
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ShareSelectedCipherData {
+pub(super) struct ShareSelectedCipherData {
     ciphers: Vec<CipherData>,
     collection_ids: Vec<CollectionId>,
 }
@@ -1323,34 +1359,13 @@ async fn put_cipher_share_selected(
     }
 
     let mut responses = Vec::with_capacity(data.ciphers.len());
-    for cipher in data.ciphers {
-        let mut shared_cipher_data = ShareCipherData {
-            cipher,
-            collection_ids: data.collection_ids.clone(),
-        };
-
-        if let Some(id) = shared_cipher_data.cipher.id.take() {
-            let response = share_cipher_by_uuid(
-                &id,
-                shared_cipher_data,
-                &headers,
-                &conn,
-                &nt,
-                Some(UpdateType::None),
-                ItemSave::Edit,
-            )
-            .await?;
-
-            // Like upstream's VisibleToClient, withhold a cipher if sharing it
-            // removed the user's access to it. Only then include its encrypted
-            // mini response; the full single-share response stays internal.
-            if let Some(shared_cipher) = Cipher::find_by_uuid(&id, &conn).await
-                && shared_cipher.is_accessible_to_user(&headers.user.uuid, &conn).await
-            {
-                responses.push(cipher_mini_from_json(response.into_inner()));
-            }
-        } else {
-            err!("Request missing ids field")
+    for cipher in share_selected(data, &headers, &conn, &nt).await? {
+        // Like upstream's VisibleToClient, withhold a cipher if sharing it
+        // removed the user's access to it. Only then include its encrypted
+        // mini response; the full single-share response stays internal.
+        if cipher.is_accessible_to_user(&headers.user.uuid, &conn).await {
+            let response = cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?;
+            responses.push(cipher_mini_from_json(response));
         }
     }
 
@@ -1364,30 +1379,126 @@ async fn put_cipher_share_selected(
     })))
 }
 
-// Keykeeper: `save` is New for the item post_ciphers_create just made, Edit
-// for an existing one (keykeeper_cipher_versions).
-async fn share_cipher_by_uuid(
+// Keykeeper: the items of a bulk move, each checked as a move of one item is,
+// and then all saved in one transaction, or none (DESIGN.md, "Saving an item:
+// everything or nothing"). Upstream saved each in turn, so a refusal left the
+// items before it moved, and the refused one's files under the
+// organization's key. Each sends no update of its own (`UpdateType::None`),
+// as upstream's, and so skips the checks that depend on one. Returns the
+// items as they're saved.
+pub(super) async fn share_selected(
+    data: ShareSelectedCipherData,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+) -> ApiResult<Vec<Cipher>> {
+    let mut items = Vec::with_capacity(data.ciphers.len());
+    let mut moves = Vec::with_capacity(data.ciphers.len());
+    let mut into = Vec::new();
+    for cipher in data.ciphers {
+        let mut shared_cipher_data = ShareCipherData {
+            cipher,
+            collection_ids: data.collection_ids.clone(),
+        };
+
+        let Some(id) = shared_cipher_data.cipher.id.take() else {
+            err!("Request missing ids field")
+        };
+        let Some(cipher) = Cipher::find_by_uuid(&id, conn).await else {
+            err!("Cipher doesn't exist")
+        };
+        let shared_to_collections = shared_folders(&cipher, &shared_cipher_data, headers, conn).await?;
+        let (transfer_cipher, mut item) = prepare_item(
+            cipher,
+            shared_cipher_data.cipher,
+            headers,
+            Some(&shared_to_collections),
+            conn,
+            &UpdateType::None,
+            ItemSave::Edit,
+        )
+        .await?;
+        if transfer_cipher && let Some(org_id) = &item.cipher.organization_uuid {
+            into.push(org_id.clone());
+        }
+        item.collections.clone_from(&shared_to_collections);
+        items.push(item);
+        moves.push((transfer_cipher, shared_to_collections));
+    }
+    let now = Utc::now().naive_utc();
+    let mut saved = Vec::with_capacity(items.len());
+    for item in &mut items {
+        item.cipher.updated_at = now;
+        saved.push(item.cipher.clone());
+    }
+    save_items(items, &headers.user.uuid, into, now, conn).await?;
+
+    for (cipher, (transfer_cipher, shared_to_collections)) in saved.iter().zip(moves) {
+        told_of_save(cipher, transfer_cipher, headers, Some(shared_to_collections), conn, nt, UpdateType::None).await;
+    }
+    Ok(saved)
+}
+
+// Keykeeper: an existing item moved into an organization, or put in more of
+// its organization's shared folders. Several at once are checked and saved
+// in `share_selected`. Returns the item as it's saved.
+pub(super) async fn share_cipher_by_uuid(
     cipher_id: &CipherId,
     data: ShareCipherData,
     headers: &Headers,
     conn: &DbConn,
     nt: &Notify<'_>,
-    override_ut: Option<UpdateType>,
-    save: ItemSave,
-) -> JsonResult {
-    let mut cipher = if let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await {
-        if cipher.is_write_accessible_to_user(&headers.user.uuid, conn).await {
-            cipher
-        } else {
-            err!("Cipher is not write accessible")
-        }
-    } else {
+) -> ApiResult<Cipher> {
+    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
         err!("Cipher doesn't exist")
     };
+    share_cipher(cipher, data, headers, conn, nt, ItemSave::Edit).await
+}
+
+// Keykeeper: `save` is New for the item post_ciphers_create makes, Edit for
+// an existing one (keykeeper_cipher_versions). Its shared folders are
+// checked, and then the item is saved with its links to them, in one
+// transaction (`update_cipher_from_data`). Returns the item as it's saved.
+async fn share_cipher(
+    mut cipher: Cipher,
+    data: ShareCipherData,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+    save: ItemSave,
+) -> ApiResult<Cipher> {
+    let shared_to_collections = shared_folders(&cipher, &data, headers, conn).await?;
+
+    // When LastKnownRevisionDate is None, it is a new cipher, so send CipherCreate.
+    // Keykeeper: several at once send no update each (`share_selected`).
+    let ut = if data.cipher.last_known_revision_date.is_some() {
+        UpdateType::SyncCipherUpdate
+    } else {
+        UpdateType::SyncCipherCreate
+    };
+
+    update_cipher_from_data(&mut cipher, data.cipher, headers, Some(shared_to_collections), conn, nt, ut, save).await?;
+    Ok(cipher)
+}
+
+// Keykeeper: the shared folders an item is put in by a share, each checked,
+// with nothing saved: upstream linked each as it went, before the item's own
+// checks.
+async fn shared_folders(
+    cipher: &Cipher,
+    data: &ShareCipherData,
+    headers: &Headers,
+    conn: &DbConn,
+) -> ApiResult<Vec<CollectionId>> {
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid, conn).await {
+        err!("Cipher is not write accessible")
+    }
 
     // `update_cipher_from_data()` rejects this too, but only after the collections below were
     // already linked. There are no transactions, so that would leave the cipher linked to a
     // collection of another organization.
+    // Keykeeper: nothing is linked before the item is saved now, but it's
+    // still refused here first, with the same message.
     if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.cipher.organization_id {
         err!("Organization mismatch. Please resync the client before updating the cipher")
     }
@@ -1426,25 +1537,9 @@ async fn share_cipher_by_uuid(
                 may_add_to(&item, access.in_collection(organization_id, col_id))?;
             }
         }
-        for col_id in &data.collection_ids {
-            CollectionCipher::save(&cipher.uuid, col_id, conn).await?;
-            shared_to_collections.push(col_id.clone());
-        }
+        shared_to_collections.extend(data.collection_ids.iter().cloned());
     }
-
-    // When LastKnownRevisionDate is None, it is a new cipher, so send CipherCreate.
-    // If there is an override, like when handling multiple items, we want to prevent a push notification for every single item
-    let ut = if let Some(ut) = override_ut {
-        ut
-    } else if data.cipher.last_known_revision_date.is_some() {
-        UpdateType::SyncCipherUpdate
-    } else {
-        UpdateType::SyncCipherCreate
-    };
-
-    update_cipher_from_data(&mut cipher, data.cipher, headers, Some(shared_to_collections), conn, nt, ut, save).await?;
-
-    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+    Ok(shared_to_collections)
 }
 
 /// v2 API for downloading an attachment. This just redirects the client to
