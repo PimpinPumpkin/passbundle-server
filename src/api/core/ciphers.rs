@@ -23,9 +23,10 @@ use crate::{
         models::{
             Archive, Attachment, AttachmentId, Cipher, CipherId, Collection, CollectionCipher, CollectionId, EventType,
             Favorite, Folder, FolderCipher, FolderId, History, ItemSave, KeyId, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY,
-            Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, User, UserId,
-            encrypted_size,
+            Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, SignedIn, User,
+            UserId, encrypted_size,
             keykeeper_folder_permissions::{Access, Grid, collections_of},
+            save_deleted_at,
         },
     },
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
@@ -392,7 +393,7 @@ pub(super) async fn post_ciphers_create(
 
 /// Called when creating a new user-owned cipher.
 #[post("/ciphers", data = "<data>")]
-async fn post_ciphers(data: Json<CipherData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+pub(super) async fn post_ciphers(data: Json<CipherData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let mut data: CipherData = data.into_inner();
 
     if data.encrypted_for != headers.user.uuid {
@@ -755,7 +756,10 @@ pub async fn update_cipher_from_data(
     let now = Utc::now().naive_utc();
     item.cipher.updated_at = now;
     let saved = item.cipher.clone();
-    save_items(vec![item], &headers.user.uuid, into.into_iter().collect(), now, conn).await?;
+    // Keykeeper: a personal item is under its owner's key, so it's saved only
+    // if this session hasn't ended since it signed in (keykeeper_stale_saves).
+    let signed_in = saved.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
+    save_items(vec![item], &headers.user.uuid, signed_in.as_ref(), into.into_iter().collect(), now, conn).await?;
     *cipher = saved;
     told_of_save(cipher, transfer_cipher, headers, shared_to_collections, conn, nt, ut).await;
     Ok(())
@@ -872,6 +876,9 @@ pub(super) async fn post_ciphers_import(
         item.folder = folder_id;
         import.items.push(item);
     }
+    // Keykeeper: under the importer's key, so saved only if this session hasn't ended since it signed in
+    // (keykeeper_stale_saves).
+    import.signed_in = Some(SignedIn::of(&headers.user));
     import.save(&headers.user.uuid, &conn).await?;
 
     // Keykeeper: the import is saved, so this only logs a failure: an error here would have it imported again.
@@ -1431,7 +1438,11 @@ pub(super) async fn share_selected(
         item.cipher.updated_at = now;
         saved.push(item.cipher.clone());
     }
-    save_items(items, &headers.user.uuid, into, now, conn).await?;
+    // Keykeeper: moves end up in an organization; one that doesn't would be
+    // under the owner's key, so checked as `update_cipher_from_data` checks it.
+    let signed_in =
+        items.iter().any(|item| item.cipher.organization_uuid.is_none()).then(|| SignedIn::of(&headers.user));
+    save_items(items, &headers.user.uuid, signed_in.as_ref(), into, now, conn).await?;
 
     for (cipher, (transfer_cipher, shared_to_collections)) in saved.iter().zip(moves) {
         told_of_save(cipher, transfer_cipher, headers, Some(shared_to_collections), conn, nt, UpdateType::None).await;
@@ -1572,7 +1583,7 @@ async fn get_attachment(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AttachmentRequestData {
+pub(super) struct AttachmentRequestData {
     key: String,
     file_name: String,
     file_size: NumberOrString,
@@ -1623,7 +1634,7 @@ async fn attachment_size_limit(cipher: &Cipher, size_adjust: i64, conn: &DbConn)
 /// For upstream's cloud-hosted service, it's an Azure object storage API.
 /// For self-hosted instances, it's another API on the local instance.
 #[post("/ciphers/<cipher_id>/attachment/v2", data = "<data>")]
-async fn post_attachment_v2(
+pub(super) async fn post_attachment_v2(
     cipher_id: CipherId,
     data: Json<AttachmentRequestData>,
     headers: Headers,
@@ -1661,7 +1672,10 @@ async fn post_attachment_v2(
     let attachment_id = crypto::generate_attachment_id();
     let attachment =
         Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
-    attachment.save(&conn).await.expect("Error saving attachment");
+    // Keykeeper: a personal item's file is under its owner's key, so it's saved only if this session hasn't ended
+    // since it signed in (keykeeper_stale_saves).
+    let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
+    attachment.save_signed_in(signed_in.as_ref(), &conn).await?;
     notify_attachment_created(&cipher, &headers, &conn, &nt).await;
 
     let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
@@ -1757,7 +1771,8 @@ async fn save_attachment(
             if size != attachment.file_size {
                 // Update the attachment with the actual file size.
                 attachment.file_size = size;
-                attachment.save(&conn).await.expect("Error updating attachment");
+                // Keykeeper: only the size, so its name and key stay as they're stored (keykeeper_stale_saves).
+                attachment.save_size(&conn).await?;
             }
         } else {
             attachment.delete(&conn).await.ok();
@@ -1780,7 +1795,9 @@ async fn save_attachment(
         }
         let attachment =
             Attachment::new(file_id.clone(), cipher_id.clone(), encrypted_filename.unwrap(), size, data.key);
-        attachment.save(&conn).await.expect("Error saving attachment");
+        // Keykeeper: as in the v2 API (keykeeper_stale_saves).
+        let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
+        attachment.save_signed_in(signed_in.as_ref(), &conn).await?;
     }
 
     save_temp_file(&PathType::Attachments, &format!("{cipher_id}/{file_id}"), data.data, true).await?;
@@ -1956,7 +1973,12 @@ async fn delete_cipher_post_admin(cipher_id: CipherId, headers: Headers, conn: D
 }
 
 #[put("/ciphers/<cipher_id>/delete")]
-async fn delete_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+pub(super) async fn delete_cipher_put(
+    cipher_id: CipherId,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::SoftSingle, &nt).await
     // soft delete
 }
@@ -2046,7 +2068,12 @@ async fn delete_cipher_selected_put_admin(
 }
 
 #[put("/ciphers/<cipher_id>/restore")]
-async fn restore_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+pub(super) async fn restore_cipher_put(
+    cipher_id: CipherId,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
     restore_cipher_by_uuid(&cipher_id, &headers, false, &conn, &nt).await
 }
 
@@ -2288,7 +2315,8 @@ async fn delete_cipher_by_uuid(
 
     if *delete_options == CipherDeleteOptions::SoftSingle || *delete_options == CipherDeleteOptions::SoftMulti {
         cipher.deleted_at = Some(Utc::now().naive_utc());
-        cipher.save(conn).await?;
+        // Keykeeper: only when, so the rest stays as it's stored (keykeeper_stale_saves).
+        save_deleted_at(&mut cipher, conn).await?;
         if *delete_options == CipherDeleteOptions::SoftSingle {
             nt.send_cipher_update(
                 UpdateType::SyncCipherUpdate,
@@ -2375,7 +2403,8 @@ async fn restore_cipher_by_uuid(
     }
 
     cipher.deleted_at = None;
-    cipher.save(conn).await?;
+    // Keykeeper: only when, so the rest stays as it's stored (keykeeper_stale_saves).
+    save_deleted_at(&mut cipher, conn).await?;
 
     if !multi_restore {
         nt.send_cipher_update(

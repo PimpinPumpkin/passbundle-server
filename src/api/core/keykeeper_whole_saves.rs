@@ -27,7 +27,8 @@ use crate::{
         models::{
             Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionId, Device, DeviceId,
             EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, Membership,
-            MembershipId, OrganizationId, Send, SendId, User, UserId, UserSettings, lock_own_items,
+            MembershipId, OrganizationId, Send, SendId, SignedIn, User, UserId, UserSettings, check_signed_in,
+            lock_own_items,
         },
         schema::{
             archives, attachments, ciphers, ciphers_collections, collections, devices, emergency_access, favorites,
@@ -214,23 +215,28 @@ impl PreparedItem {
 /// folder, favorite, and archived date, and its links to shared folders, in
 /// one transaction, or nothing: one item (an edit, a new item, or a move into
 /// an organization), or every item of a bulk move. `into` is each
-/// organization they go into, for a new organization item or a move. The
-/// caller moves revision dates and sends events and notifications once it's
-/// saved. See DESIGN.md, "Saving an item: everything or nothing".
+/// organization they go into, for a new organization item or a move.
+/// `signed_in` is the saver's session when an item ends up personal, under
+/// their key: nothing is saved if it has ended since it signed in (401,
+/// keykeeper_stale_saves). The caller moves revision dates and sends events
+/// and notifications once it's saved. See DESIGN.md, "Saving an item:
+/// everything or nothing".
 pub async fn save_items(
     items: Vec<PreparedItem>,
     by: &UserId,
+    signed_in: Option<&SignedIn>,
     into: Vec<OrganizationId>,
     now: NaiveDateTime,
     conn: &DbConn,
 ) -> EmptyResult {
     let by = by.clone();
+    let signed_in = signed_in.cloned();
     let ids: Vec<CipherId> = items.iter().map(|item| item.cipher.uuid.clone()).collect();
     let saved = conn
         .run(move |conn| {
             write_locked(
                 conn,
-                |conn| lock_saves(&by, into, ids, conn),
+                |conn| lock_saves(&by, signed_in.as_ref(), into, ids, conn),
                 |conn| {
                     for item in items {
                         item.write(&by, now, conn)?;
@@ -243,11 +249,12 @@ pub async fn save_items(
     if matches!(saved, Err(NotFound)) {
         err!(ITEM_CHANGED_MEANWHILE)
     }
-    saved.map_res("Error saving cipher")
+    crate::db::models::answer(saved, "Error saving cipher")
 }
 
 /// The locks of `save_items` on PostgreSQL, in the order a key change and an
-/// import take theirs: the saver's row first (`lock_importer`); then each
+/// import take theirs: the saver's row first (`lock_importer`, which checks
+/// their session for an item under their key, on SQLite too); then each
 /// organization the items go into, with the lock its rows' foreign keys take
 /// anyway (`FOR KEY SHARE`), so before the items rather than when one is
 /// written; then the items' own rows, locked for update in the order of their
@@ -255,11 +262,12 @@ pub async fn save_items(
 /// transaction holds the write lock already.
 fn lock_saves(
     by: &UserId,
+    signed_in: Option<&SignedIn>,
     mut into: Vec<OrganizationId>,
     mut items: Vec<CipherId>,
     conn: &mut DbConnInner,
 ) -> QueryResult<()> {
-    lock_importer(by, conn)?;
+    lock_importer(by, signed_in, conn)?;
     #[cfg(not(postgresql))]
     let _ = (&mut into, &mut items);
     match conn {
@@ -300,6 +308,9 @@ pub struct Import {
     /// New shared folders.
     pub collections: Vec<Collection>,
     pub items: Vec<PreparedItem>,
+    /// The importer's session, for a personal import, which is under their
+    /// account's key: checked first (`check_signed_in`).
+    pub signed_in: Option<SignedIn>,
 }
 
 impl Import {
@@ -309,10 +320,11 @@ impl Import {
     /// first (`lock_importer`), and one that's gone already fails the import.
     pub async fn save(self, by: &UserId, conn: &DbConn) -> EmptyResult {
         let by = by.clone();
-        conn.run(move |conn| {
+        let signed_in = self.signed_in.clone();
+        let saved = conn.run(move |conn| {
             write_locked(
                 conn,
-                |conn| lock_importer(&by, conn),
+                |conn| lock_importer(&by, signed_in.as_ref(), conn),
                 |conn| {
                     let now = Utc::now().naive_utc();
                     for mut folder in self.folders {
@@ -328,9 +340,8 @@ impl Import {
                     Ok(())
                 },
             )
-        })
-        .await
-        .map_res("The import couldn't be saved, so nothing was imported. Try again.")
+        });
+        crate::db::models::answer(saved.await, "The import couldn't be saved, so nothing was imported. Try again.")
     }
 }
 
@@ -340,8 +351,13 @@ impl Import {
 /// the organization's, which its new rows take the same way. Adding an event
 /// destination (`EventDestination::insert_capped`) locks the person and then
 /// the organization, so taking them the other way round could deadlock with
-/// it. On SQLite the transaction holds the write lock already.
-fn lock_importer(by: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+/// it. On SQLite the transaction holds the write lock already. A save under
+/// the saver's own key (a personal import or item) takes the stronger `FOR
+/// SHARE` instead, and checks their session (`check_signed_in`).
+fn lock_importer(by: &UserId, signed_in: Option<&SignedIn>, conn: &mut DbConnInner) -> QueryResult<()> {
+    if let Some(signed_in) = signed_in {
+        return check_signed_in(signed_in, conn);
+    }
     #[cfg(not(postgresql))]
     let _ = by;
     match conn {
@@ -628,6 +644,10 @@ impl KeyChange {
         }
 
         user.updated_at = now;
+        // The stored key ID was the old key's, which the new one doesn't
+        // have: forgotten, so its apps can record the new key's
+        // (`post_user_key`).
+        user.key_id = None;
         one_row(
             diesel::update(users::table.filter(users::uuid.eq(&user.uuid)))
                 .set((
@@ -635,6 +655,7 @@ impl KeyChange {
                     users::akey.eq(&user.akey),
                     users::password_hash.eq(&user.password_hash),
                     users::security_stamp.eq(&user.security_stamp),
+                    users::key_id.eq(&user.key_id),
                     users::updated_at.eq(now),
                 ))
                 .execute(conn)?,
@@ -651,13 +672,12 @@ impl KeyChange {
     }
 }
 
-/// Ends the account's sessions in the key change's transaction, as
-/// `User::reset_security_stamp` does with a new security stamp: another
-/// refresh token for each device, with its remembered two-step login
-/// forgotten, its phones' push addresses gone, and any two-step login setup
-/// ended. The web vault tabs' reload keys, which are only in memory, go once
-/// it's saved.
-fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+/// Ends the account's sessions in the transaction that saves its new security
+/// stamp (this key change's, or `User::save_from`'s): another refresh token
+/// for each device, with its remembered two-step login forgotten, its phones'
+/// push addresses gone, and any two-step login setup ended. The web vault
+/// tabs' reload keys, which are only in memory, go once it's saved.
+pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     diesel::delete(push_endpoints::table.filter(push_endpoints::user_uuid.eq(user))).execute(conn)?;
     let own_devices: Vec<DeviceId> =
         devices::table.filter(devices::user_uuid.eq(user)).select(devices::uuid).order(devices::uuid).load(conn)?;
@@ -728,9 +748,9 @@ mod tests {
         db::{
             DbPool,
             models::{
-                Archive, CollectionCipher, EmergencyAccessType, Favorite, FolderCipher, ItemSave, KEY_CHANGE_ALLOWANCE,
-                MAX_ITEM_BYTES, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType, Organization, PushEndpoint,
-                SendType, TwoStepSetupSession, encrypted_size,
+                Archive, CollectionCipher, Credentials, EmergencyAccessType, Favorite, FolderCipher, ItemSave,
+                KEY_CHANGE_ALLOWANCE, MAX_ITEM_BYTES, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType,
+                Organization, PushEndpoint, SendType, TwoStepSetupSession, encrypted_size,
                 keykeeper_folder_permissions::{self, Grid},
             },
         },
@@ -906,11 +926,11 @@ mod tests {
         let beta = organization("Beta", conn).await;
         let mut in_acme = join(&user, &acme, MembershipType::User, conn).await;
         in_acme.reset_password_key = Some("old:recovery".to_owned());
-        in_acme.save(conn).await.unwrap();
+        in_acme.save_signed_in(&SignedIn::of(&user), conn).await.unwrap();
         let in_beta = join(&user, &beta, MembershipType::User, conn).await;
         let mut zoe_in_beta = join(&zoe, &beta, MembershipType::User, conn).await;
         zoe_in_beta.reset_password_key = Some("old:others-recovery".to_owned());
-        zoe_in_beta.save(conn).await.unwrap();
+        zoe_in_beta.save_signed_in(&SignedIn::of(&zoe), conn).await.unwrap();
 
         let bills = folder(&user, "old:bills", conn).await;
         let travel = folder(&user, "old:travel", conn).await;
@@ -932,7 +952,7 @@ mod tests {
         edit(&mut shared, "old:shared-edited", &user, conn).await;
         file(&shared, &format!("{who}-shared"), conn).await;
 
-        UserSettings::save(&user.uuid, "old:settings", conn).await.unwrap();
+        UserSettings::save(&user.uuid, None, "old:settings", conn).await.unwrap();
         let mut laptop = device(&user);
         laptop.refresh_token = "old:refresh-token".to_owned();
         laptop.twofactor_remember = Some("old:remembered".to_owned());
@@ -1473,8 +1493,12 @@ mod tests {
                     (&mia.in_beta.uuid, &mia.in_beta.org_uuid, Some("old:beta".to_owned()))
                 };
                 let mut member = Membership::find_by_uuid_and_org(id, org, conn).await.unwrap();
-                member.reset_password_key = key;
-                member.save(conn).await.unwrap();
+                if key.is_some() {
+                    member.reset_password_key = key;
+                    member.save_signed_in(&SignedIn::of(user), conn).await.unwrap();
+                } else {
+                    member.forget_recovery_key(conn).await.unwrap();
+                }
             }
             "a new item" => drop(item(2, "meanwhile", user, None, conn).await),
             "an item edited" | "an item in the trash" | "an item moved to Acme" => {
@@ -1499,23 +1523,25 @@ mod tests {
             }
             "a new master password" => {
                 let mut user = User::find_by_uuid(&user.uuid, conn).await.unwrap();
+                let read = Credentials::of(&user);
                 user.set_password("other-hash", Some("old:other".to_owned()), true, None, conn).await.unwrap();
-                user.save(conn).await.unwrap();
+                user.save_from(&read, conn).await.unwrap();
             }
             "sessions ended" => {
                 let mut user = User::find_by_uuid(&user.uuid, conn).await.unwrap();
-                user.reset_security_stamp(conn).await.unwrap();
-                user.save(conn).await.unwrap();
+                user.end_sessions_now(conn).await.unwrap();
             }
             "another private key" => {
                 let mut user = User::find_by_uuid(&user.uuid, conn).await.unwrap();
+                let read = Credentials::of(&user);
                 user.private_key = Some("old:other".to_owned());
-                user.save(conn).await.unwrap();
+                user.save_from(&read, conn).await.unwrap();
             }
             "other KDF settings" => {
                 let mut user = User::find_by_uuid(&user.uuid, conn).await.unwrap();
+                let read = Credentials::of(&user);
                 user.client_kdf_iter = 700_000;
-                user.save(conn).await.unwrap();
+                user.save_from(&read, conn).await.unwrap();
             }
             "a Send opened and a legacy contact's request" => {
                 let mut sent = Send::find_by_uuid(&mia.send.uuid, conn).await.unwrap();

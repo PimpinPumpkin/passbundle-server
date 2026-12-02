@@ -758,27 +758,9 @@ impl Membership {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         User::update_uuid_revision(&self.user_uuid, conn).await;
 
-        let saved: EmptyResult = db_run! { conn:
-            mysql {
-                diesel::insert_into(users_organizations::table)
-                    .values(self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error adding user to organization")
-            }
-            postgresql, sqlite {
-                diesel::insert_into(users_organizations::table)
-                    .values(self)
-                    .on_conflict(users_organizations::uuid)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error adding user to organization")
-            }
-        };
-        saved?;
+        // Keykeeper: an existing membership keeps its stored recovery key
+        // (keykeeper_stale_saves).
+        self.save_keeping_recovery_key(conn).await?;
         // Keykeeper: a revoked member's own passwords' numbers go once no
         // organization sees them (keykeeper_member_health).
         if self.status <= MembershipStatus::Revoked as i32 {

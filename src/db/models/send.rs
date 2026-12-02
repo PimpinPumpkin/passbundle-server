@@ -205,26 +205,9 @@ impl Send {
         self.update_users_revision(conn).await;
         self.revision_date = Utc::now().naive_utc();
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(sends::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving send")
-            }
-            postgresql, sqlite {
-                diesel::insert_into(sends::table)
-                    .values(&*self)
-                    .on_conflict(sends::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving send")
-            }
-        }
+        // Keykeeper: an existing Send keeps its stored key
+        // (keykeeper_stale_saves).
+        self.save_keeping_key(conn).await
     }
 
     /// Registers an access, incrementing `access_count` only while below `max_access_count`.

@@ -16,8 +16,9 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Cipher, EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus,
-            EmergencyAccessType, Invitation, Membership, MembershipType, OrgPolicy, TwoFactor, User, UserId,
+            Cipher, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess, EmergencyAccessId,
+            EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership, MembershipType, OrgPolicy, SignedIn,
+            TwoFactor, User, UserId,
         },
     },
     mail,
@@ -127,7 +128,7 @@ async fn get_emergency_access(emer_id: EmergencyAccessId, headers: Headers, conn
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EmergencyAccessUpdateData {
+pub(super) struct EmergencyAccessUpdateData {
     r#type: NumberOrString,
     wait_time_days: i32,
     key_encrypted: Option<String>,
@@ -145,7 +146,7 @@ async fn put_emergency_access(
 }
 
 #[post("/emergency-access/<emer_id>", data = "<data>")]
-async fn post_emergency_access(
+pub(super) async fn post_emergency_access(
     emer_id: EmergencyAccessId,
     data: Json<EmergencyAccessUpdateData>,
     headers: Headers,
@@ -173,11 +174,14 @@ async fn post_emergency_access(
 
     emergency_access.atype = new_type as i32;
     emergency_access.wait_time_days = data.wait_time_days;
+    // Keykeeper: a new key is saved only if this session hasn't ended since it
+    // signed in; without one, the stored key stays (keykeeper_stale_saves).
     if data.key_encrypted.is_some() {
         emergency_access.key_encrypted = data.key_encrypted;
+        emergency_access.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
+    } else {
+        emergency_access.save(&conn).await?;
     }
-
-    emergency_access.save(&conn).await?;
     Ok(Json(emergency_access.to_json()))
 }
 
@@ -419,12 +423,12 @@ async fn accept_invite(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ConfirmData {
+pub(super) struct ConfirmData {
     key: String,
 }
 
 #[post("/emergency-access/<emer_id>/confirm", data = "<data>")]
-async fn confirm_emergency_access(
+pub(super) async fn confirm_emergency_access(
     emer_id: EmergencyAccessId,
     data: Json<ConfirmData>,
     headers: Headers,
@@ -463,7 +467,9 @@ async fn confirm_emergency_access(
         emergency_access.key_encrypted = Some(key);
         emergency_access.email = None;
 
-        emergency_access.save(&conn).await?;
+        // Keykeeper: the grantor's user key, saved only if this session hasn't
+        // ended since it signed in (keykeeper_stale_saves).
+        emergency_access.save_signed_in(&SignedIn::of(&confirming_user), &conn).await?;
 
         if CONFIG.mail_enabled() {
             mail::send_emergency_access_invite_confirmed(&grantee_user.email, &grantor_user.name).await?;
@@ -479,7 +485,7 @@ async fn confirm_emergency_access(
 // region access emergency access
 
 #[post("/emergency-access/<emer_id>/initiate")]
-async fn initiate_emergency_access(
+pub(super) async fn initiate_emergency_access(
     emer_id: EmergencyAccessId,
     headers: Headers,
     signed_in: SignInMethod,
@@ -697,7 +703,7 @@ async fn takeover_emergency_access(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EmergencyAccessPasswordData {
+pub(super) struct EmergencyAccessPasswordData {
     // Legacy payload
     new_master_password_hash: Option<String>,
     key: Option<String>,
@@ -708,7 +714,7 @@ struct EmergencyAccessPasswordData {
 }
 
 #[post("/emergency-access/<emer_id>/password", data = "<data>")]
-async fn password_emergency_access(
+pub(super) async fn password_emergency_access(
     emer_id: EmergencyAccessId,
     data: Json<EmergencyAccessPasswordData>,
     headers: Headers,
@@ -734,6 +740,9 @@ async fn password_emergency_access(
     let Some(mut grantor_user) = User::find_by_uuid(&emergency_access.grantor_uuid, &conn).await else {
         err!("Grantor user not found.")
     };
+    // Keykeeper: saved only if the grantor's account is still as this read it
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&grantor_user);
 
     let (new_master_password_hash, new_key) =
         if let (Some(authentication_data), Some(unlock_data)) = (data.authentication_data, data.unlock_data) {
@@ -752,7 +761,7 @@ async fn password_emergency_access(
 
     // change grantor_user password
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
-    grantor_user.save(&conn).await?;
+    grantor_user.save_from(&read, &conn).await?;
 
     // Disable TwoFactor providers since they will otherwise block logins
     TwoFactor::delete_all_by_user(&grantor_user.uuid, &conn).await?;

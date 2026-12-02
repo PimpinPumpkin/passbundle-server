@@ -598,8 +598,8 @@ async fn end_sessions(user_id: &UserId, conn: &DbConn) -> EmptyResult {
     if user.password_hash.is_empty() {
         return Ok(());
     }
-    user.reset_security_stamp(conn).await?;
-    user.save(conn).await?;
+    // The new stamp by itself, which nothing refuses (keykeeper_stale_saves).
+    user.end_sessions_now(conn).await?;
     WS_USERS.send_logout(&user, None, conn).await;
     Ok(())
 }
@@ -693,8 +693,9 @@ pub async fn finish_setup(
         err!("That doesn't count for two-step login for your role. Choose another method.")
     }
     TwoStepSetupSession::end_for_user(&user.uuid, conn).await?;
-    user.totp_recover = Some(crate::crypto::encode_random_bytes::<20>(&data_encoding::BASE32));
-    user.save(conn).await?;
+    // Only that column (keykeeper_stale_saves).
+    let code = crate::crypto::encode_random_bytes::<20>(&data_encoding::BASE32);
+    user.save_recovery_code(Some(code), false, conn).await?;
     answer["keykeeperRecoveryCode"] = json!(user.totp_recover);
     Ok(())
 }

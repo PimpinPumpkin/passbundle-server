@@ -117,8 +117,9 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 async fn generate_recover_code(user: &mut User, conn: &DbConn) {
     if user.totp_recover.is_none() {
         let totp_recover = crypto::encode_random_bytes::<20>(&BASE32);
-        user.totp_recover = Some(totp_recover);
-        user.save(conn).await.ok();
+        // Keykeeper: only that column, and only for an account that still has
+        // none (keykeeper_stale_saves).
+        user.save_recovery_code(Some(totp_recover), true, conn).await.ok();
     }
 }
 

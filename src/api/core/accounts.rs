@@ -20,10 +20,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
-            EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, ItemSave, KeyId,
-            MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType, Organization,
-            OrganizationId, Send, SendId, User, UserId, UserKdfType,
+            AuthRequest, AuthRequestId, Cipher, CipherId, Credentials, Device, DeviceId, DeviceType,
+            DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation,
+            ItemSave, KeyId, MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType,
+            Organization, OrganizationId, Send, SendId, SignedIn, User, UserId, UserKdfType,
         },
     },
     mail,
@@ -206,7 +206,7 @@ impl RegisterDataCompat {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct KeysData {
+pub(super) struct KeysData {
     encrypted_private_key: String,
     public_key: String,
 }
@@ -403,6 +403,10 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     };
 
+    // Keykeeper: an invited account is set up only if nobody did meanwhile
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
+
     // Make sure we don't leave a lingering invitation.
     Invitation::take(&email, &conn).await;
 
@@ -440,7 +444,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     }
 
-    user.save(&conn).await?;
+    user.save_from(&read, &conn).await?;
 
     // accept any open emergency access invitations
     if !CONFIG.mail_enabled() && CONFIG.emergency_access_allowed() {
@@ -469,9 +473,12 @@ async fn accept_invitations_for_them(user_id: &UserId, conn: &DbConn) -> EmptyRe
 }
 
 #[post("/accounts/set-password", data = "<data>")]
-async fn post_set_password(data: Json<SetPasswordData>, headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: SetPasswordData = data.into_inner();
     let mut user = headers.user;
+    // Keykeeper: saved only if the account is still as the request read it
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
 
     if user.private_key.is_some() || !user.password_hash.is_empty() {
         err!("Account already initialized, cannot set password")
@@ -536,9 +543,9 @@ async fn post_set_password(data: Json<SetPasswordData>, headers: Headers, conn: 
         accept_invitations_for_them(&user.uuid, &conn).await?;
     }
 
+    user.save_from(&read, &conn).await?;
+    // Keykeeper: logged once it's saved (keykeeper_stale_saves).
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-
-    user.save(&conn).await?;
 
     Ok(Json(json!({
       "object": "set-password",
@@ -552,7 +559,7 @@ async fn profile(headers: Headers, conn: DbConn) -> Json<Value> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProfileData {
+pub(super) struct ProfileData {
     // culture: String, // Ignored, always use en-US
     name: String,
 }
@@ -563,7 +570,7 @@ async fn put_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) ->
 }
 
 #[post("/accounts/profile", data = "<data>")]
-async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: ProfileData = data.into_inner();
 
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
@@ -581,12 +588,12 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AvatarData {
+pub(super) struct AvatarData {
     avatar_color: Option<String>,
 }
 
 #[put("/accounts/avatar", data = "<data>")]
-async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: AvatarData = data.into_inner();
 
     // It looks like it only supports the 6 hex color format.
@@ -639,10 +646,12 @@ fn get_keys(headers: Headers) -> JsonResult {
 }
 
 #[post("/accounts/keys", data = "<data>")]
-async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: KeysData = data.into_inner();
 
     let mut user = headers.user;
+    // Keykeeper: only if it still has none (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
 
     if user.private_key.is_some() || user.public_key.is_some() {
         err!("User has existing keypair")
@@ -651,7 +660,7 @@ async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> Json
     user.private_key = Some(data.encrypted_private_key);
     user.public_key = Some(data.public_key);
 
-    user.save(&conn).await?;
+    user.save_from(&read, &conn).await?;
 
     Ok(Json(json!({
         "privateKey": user.private_key,
@@ -662,7 +671,7 @@ async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> Json
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ChangePassData {
+pub(super) struct ChangePassData {
     master_password_hash: String,
     master_password_hint: Option<String>,
     authentication_data: Option<AuthenticationData>,
@@ -674,15 +683,21 @@ struct ChangePassData {
 }
 
 #[post("/accounts/password", data = "<data>")]
-async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+pub(super) async fn post_password(
+    data: Json<ChangePassData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     let data: ChangePassData = data.into_inner();
     let user = headers.user;
+    // Keykeeper: saved only if the account is still as the request read it
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
 
     if !user.check_valid_password(&data.master_password_hash) {
         err!("Invalid password")
     }
-
-    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
     let (new_master_password_hash, new_key) =
         if let (Some(unlock_data), Some(authentication_data)) = (data.unlock_data, data.authentication_data) {
@@ -722,14 +737,17 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     )
     .await?;
 
-    let save_result = user.save(&conn).await;
+    // Keykeeper: a refused change signs nobody out, and isn't logged as a
+    // change (keykeeper_stale_saves).
+    user.save_from(&read, &conn).await?;
+    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
     // Adding the device uuid will prevent this.
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
-    save_result
+    Ok(())
 }
 
 /// Keykeeper: the KDF settings an account can have, the same bounds PassBundle's apps accept (passbundle-apps
@@ -827,14 +845,14 @@ pub(super) struct UnlockData {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ChangeKdfData {
+pub(super) struct ChangeKdfData {
     authentication_data: AuthenticationData,
     unlock_data: UnlockData,
     master_password_hash: String,
 }
 
 #[post("/accounts/kdf", data = "<data>")]
-async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+pub(super) async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     let data: ChangeKdfData = data.into_inner();
 
     if !headers.user.check_valid_password(&data.master_password_hash) {
@@ -844,6 +862,9 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
     data.authentication_data.check(&headers.user, &data.unlock_data)?;
 
     let mut user = headers.user;
+    // Keykeeper: saved only if the account is still as the request read it
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
 
     set_kdf_data(&mut user, &data.unlock_data.kdf)?;
 
@@ -855,11 +876,12 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
         &conn,
     )
     .await?;
-    let save_result = user.save(&conn).await;
+    // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
+    user.save_from(&read, &conn).await?;
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
-    save_result
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1149,30 +1171,39 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct KeyIdData {
+pub(super) struct KeyIdData {
     user_key_id: KeyId,
 }
 
 #[post("/accounts/key-management/user-key-id", data = "<data>")]
-async fn post_user_key(data: Json<KeyIdData>, headers: Headers, conn: DbConn) -> EmptyResult {
+pub(super) async fn post_user_key(data: Json<KeyIdData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let mut user = headers.user;
+    // Keykeeper: only for the key the request read, which still has no ID
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
     if user.key_id.is_some() {
         err_code!("Unexpected data", Status::UnprocessableEntity.code);
     }
 
     user.key_id = Some(data.into_inner().user_key_id);
-    user.save(&conn).await
+    user.save_from(&read, &conn).await
 }
 
 #[post("/accounts/security-stamp", data = "<data>")]
-async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+pub(super) async fn post_sstamp(
+    data: Json<PasswordOrOtpData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
     data.validate(&user, true, &conn).await?;
 
-    user.reset_security_stamp(&conn).await?;
-    let save_result = user.save(&conn).await;
+    // Keykeeper: the new stamp by itself, with every session's end
+    // (keykeeper_stale_saves).
+    let save_result = user.end_sessions_now(&conn).await;
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -1183,13 +1214,13 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EmailTokenData {
+pub(super) struct EmailTokenData {
     master_password_hash: String,
     new_email: String,
 }
 
 #[post("/accounts/email-token", data = "<data>")]
-async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
+pub(super) async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
     if !CONFIG.email_change_allowed() {
         err!("Email change is not allowed.");
     }
@@ -1245,7 +1276,7 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ChangeEmailData {
+pub(super) struct ChangeEmailData {
     master_password_hash: String,
     new_email: String,
 
@@ -1255,13 +1286,21 @@ struct ChangeEmailData {
 }
 
 #[post("/accounts/email", data = "<data>")]
-async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+pub(super) async fn post_email(
+    data: Json<ChangeEmailData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     if !CONFIG.email_change_allowed() {
         err!("Email change is not allowed.");
     }
 
     let data: ChangeEmailData = data.into_inner();
     let mut user = headers.user;
+    // Keykeeper: saved only if the account is still as the request read it
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
 
     if !user.check_valid_password(&data.master_password_hash) {
         err!("Invalid password")
@@ -1299,11 +1338,12 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
 
     user.set_password(&data.new_master_password_hash, Some(data.key), true, None, &conn).await?;
 
-    let save_result = user.save(&conn).await;
+    // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
+    user.save_from(&read, &conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
-    save_result
+    Ok(())
 }
 
 #[post("/accounts/verify-email")]
@@ -1567,11 +1607,13 @@ struct SecretVerificationRequest {
 // Change the KDF Iterations if necessary
 pub async fn kdf_upgrade(user: &mut User, pwd_hash: &str, conn: &DbConn) -> ApiResult<()> {
     if user.password_iterations < CONFIG.password_iterations() {
-        user.password_iterations = CONFIG.password_iterations();
-        user.set_password(pwd_hash, None, false, None, conn).await?;
-
-        if let Err(e) = user.save(conn).await {
-            error!("Error updating user: {e:#?}");
+        // Keykeeper: only the password's columns, and only if the password is
+        // still the one just checked, so a sign-in never puts back one changed
+        // since, and never waits or fails for it (keykeeper_stale_saves).
+        match user.save_rehashed_password(pwd_hash, CONFIG.password_iterations(), conn).await {
+            Ok(true) => {}
+            Ok(false) => warn!("The password of {} changed while it was rehashed, so it was left as it is", user.uuid),
+            Err(e) => error!("Error updating user: {e:#?}"),
         }
     }
     Ok(())
@@ -1591,15 +1633,20 @@ async fn verify_password(data: Json<SecretVerificationRequest>, headers: Headers
     Ok(Json(master_password_policy(&user, &conn).await))
 }
 
-async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn update_api_key(
+    data: Json<PasswordOrOtpData>,
+    rotate: bool,
+    headers: Headers,
+    conn: DbConn,
+) -> JsonResult {
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
     data.validate(&user, true, &conn).await?;
 
     if rotate || user.api_key.is_none() {
-        user.api_key = Some(crypto::generate_api_key());
-        user.save(&conn).await.expect("Error saving API key");
+        // Keykeeper: only that column (keykeeper_stale_saves).
+        user.save_new_api_key(!rotate, &conn).await?;
     }
 
     Ok(Json(json!({
@@ -1909,7 +1956,7 @@ async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AuthResponseRequest {
+pub(super) struct AuthResponseRequest {
     device_identifier: DeviceId,
     // Keykeeper: only an approval needs the key; a denial needn't send one.
     // A master password hash, which upstream's clients may send, is ignored.
@@ -1918,7 +1965,7 @@ struct AuthResponseRequest {
 }
 
 #[put("/auth-requests/<auth_request_id>", data = "<data>")]
-async fn put_auth_request(
+pub(super) async fn put_auth_request(
     auth_request_id: AuthRequestId,
     data: Json<AuthResponseRequest>,
     headers: Headers,
@@ -1982,7 +2029,9 @@ async fn put_auth_request(
         auth_request.master_password_hash = None;
         auth_request.response_device_id = Some(data.device_identifier.clone());
         auth_request.response_date = Some(response_date);
-        auth_request.save(&conn).await?;
+        // Keykeeper: it carries the user key, so it's saved only if this
+        // session hasn't ended since it signed in (keykeeper_stale_saves).
+        auth_request.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
@@ -2399,8 +2448,9 @@ mod tests {
         let pool = DbPool::for_test_pool();
         let conn = pool.get().await.unwrap();
         let mut kim = account("kim@example.test", "hash", &conn).await;
+        let read = Credentials::of(&kim);
         kim.client_kdf_iter = 800_000;
-        kim.save(&conn).await.unwrap();
+        kim.save_from(&read, &conn).await.unwrap();
         let nt: Notify<'_> = (&*crate::api::WS_USERS).into();
 
         let refused = post_kdf(kdf_change(&kim.email, 599_999), headers(&kim.uuid, &conn).await, conn, nt).await;

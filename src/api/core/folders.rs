@@ -6,7 +6,7 @@ use crate::{
     auth::Headers,
     db::{
         DbConn,
-        models::{Folder, FolderId},
+        models::{Folder, FolderId, SignedIn},
     },
     util::deser_opt_nonempty_str,
 };
@@ -45,12 +45,14 @@ pub struct FolderData {
 }
 
 #[post("/folders", data = "<data>")]
-async fn post_folders(data: Json<FolderData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+pub(super) async fn post_folders(data: Json<FolderData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let data: FolderData = data.into_inner();
 
-    let mut folder = Folder::new(headers.user.uuid, data.name);
+    let mut folder = Folder::new(headers.user.uuid.clone(), data.name);
 
-    folder.save(&conn).await?;
+    // Keykeeper: under the account's key, so saved only if this session
+    // hasn't ended since it signed in (keykeeper_stale_saves).
+    folder.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
     nt.send_folder_update(UpdateType::SyncFolderCreate, &folder, &headers.device, &conn).await;
 
     Ok(Json(folder.to_json()))
@@ -68,7 +70,7 @@ async fn post_folder(
 }
 
 #[put("/folders/<folder_id>", data = "<data>")]
-async fn put_folder(
+pub(super) async fn put_folder(
     folder_id: FolderId,
     data: Json<FolderData>,
     headers: Headers,
@@ -83,7 +85,8 @@ async fn put_folder(
 
     folder.name = data.name;
 
-    folder.save(&conn).await?;
+    // Keykeeper: as a new folder (keykeeper_stale_saves).
+    folder.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
     nt.send_folder_update(UpdateType::SyncFolderUpdate, &folder, &headers.device, &conn).await;
 
     Ok(Json(folder.to_json()))

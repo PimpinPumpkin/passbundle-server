@@ -18,10 +18,11 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Cipher, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId, CollectionUser, Device,
-            EventType, FillAssistPolicyData, Group, GroupId, GroupUser, Invitation, Membership, MembershipId,
+            Cipher, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId, CollectionUser, Credentials,
+            Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser, Invitation, Membership, MembershipId,
             MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey,
-            OrganizationId, TwoFactor, TwoFactorType, User, UserId, exempt_from_member_policies, invite_hours,
+            OrganizationId, SignedIn, TwoFactor, TwoFactorType, User, UserId, exempt_from_member_policies,
+            invite_hours,
             keykeeper_folder_permissions::{self as folder_permissions, Access, Extras, Grid},
             keykeeper_roles::{self, FolderAccess, GroupState, Reach},
         },
@@ -3699,7 +3700,7 @@ async fn get_group_members(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OrganizationUserResetPasswordEnrollmentRequest {
+pub(super) struct OrganizationUserResetPasswordEnrollmentRequest {
     reset_password_key: Option<String>,
     master_password_hash: Option<String>,
     otp: Option<String>,
@@ -3783,6 +3784,9 @@ async fn recover_account(
     let Some(mut user) = User::find_by_uuid(&member.user_uuid, &conn).await else {
         err!("User not found")
     };
+    // Keykeeper: saved only if the account is still as this read it
+    // (keykeeper_stale_saves).
+    let read = Credentials::of(&user);
 
     check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers, &conn).await?;
 
@@ -3854,7 +3858,7 @@ async fn recover_account(
         }
     }
 
-    user.save(&conn).await?;
+    user.save_from(&read, &conn).await?;
     watch.settle(&conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
@@ -3962,7 +3966,7 @@ async fn check_reset_password_applicable(org_id: &OrganizationId, conn: &DbConn)
 }
 
 #[put("/organizations/<org_id>/users/<user_id>/reset-password-enrollment", data = "<data>")]
-async fn put_reset_password_enrollment(
+pub(super) async fn put_reset_password_enrollment(
     org_id: OrganizationId,
     user_id: UserId,
     headers: OrgMemberHeaders,
@@ -4050,8 +4054,15 @@ async fn put_reset_password_enrollment(
         return Ok(());
     }
 
-    membership.reset_password_key = reset_password_key;
-    membership.save(&conn).await?;
+    // Keykeeper: the member's user key, saved only if this session hasn't
+    // ended since it signed in; a withdrawal clears it by itself
+    // (keykeeper_stale_saves).
+    if reset_password_key.is_some() {
+        membership.reset_password_key = reset_password_key;
+        membership.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
+    } else {
+        membership.forget_recovery_key(&conn).await?;
+    }
 
     let event_type = if membership.reset_password_key.is_some() {
         EventType::OrganizationUserResetPasswordEnroll

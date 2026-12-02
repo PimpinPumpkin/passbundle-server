@@ -40,6 +40,7 @@ mod keykeeper_seals;
 mod keykeeper_site_fixes;
 pub mod keykeeper_site_rules;
 pub mod keykeeper_sso;
+mod keykeeper_stale_saves;
 pub mod keykeeper_two_step;
 mod keykeeper_user_settings;
 mod keykeeper_vault_lock;
@@ -60,6 +61,9 @@ pub use keykeeper_msp_seats::record_client_seats_job;
 pub use keykeeper_plan_clock::plan_clock_job;
 // Keykeeper: a tab's reload key goes when its account's sessions do.
 pub use keykeeper_reload_keys::forget_user as forget_reload_keys;
+// Keykeeper: the end of an account's sessions, in the transaction that saves
+// its new security stamp (keykeeper_whole_saves, keykeeper_stale_saves).
+pub(crate) use keykeeper_whole_saves::end_sessions;
 // Keykeeper: provisioning (SCIM), mounted at /scim.
 pub use keykeeper_scim::{catchers as scim_catchers, routes as scim_routes};
 pub use sends::purge_sends;
@@ -184,13 +188,13 @@ fn get_eq_domains(headers: &Headers, no_excluded: bool) -> Json<Value> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EquivDomainData {
+pub(super) struct EquivDomainData {
     excluded_global_equivalent_domains: Option<Vec<i32>>,
     equivalent_domains: Option<Vec<Vec<String>>>,
 }
 
 #[post("/settings/domains", data = "<data>")]
-async fn post_settings_domains(
+pub(super) async fn post_settings_domains(
     data: Json<EquivDomainData>,
     headers: Headers,
     conn: DbConn,
@@ -409,12 +413,19 @@ async fn accept_org_invite(
     // Keykeeper: joining may bring them under two-step login for admins.
     let watch = keykeeper_two_step::Watch::user(&user.uuid, conn).await?;
     member.status = MembershipStatus::Accepted as i32;
+    let enrolls = reset_password_key.is_some();
     member.reset_password_key = reset_password_key;
 
     // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
 
-    member.save(conn).await?;
+    // Keykeeper: their user key, for account recovery, is saved only if the
+    // session hasn't ended since it signed in (keykeeper_stale_saves).
+    if enrolls {
+        member.save_signed_in(&crate::db::models::SignedIn::of(user), conn).await?;
+    } else {
+        member.save(conn).await?;
+    }
     watch.settle(conn).await?;
 
     if CONFIG.mail_enabled() && notify_inviter {

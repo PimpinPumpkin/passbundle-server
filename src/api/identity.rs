@@ -370,7 +370,9 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
                     user.name = user_name.clone();
                 }
 
-                user.save(conn).await?;
+                // Keykeeper: only those columns, so a sign-in never waits or
+                // fails for another save (keykeeper_stale_saves).
+                user.save_verified_by_sso(conn).await?;
             }
 
             if user.email != user_infos.email {
@@ -428,7 +430,8 @@ async fn keykeeper_sso_login(
         // email counts as verified, and the apps ask them for a master
         // password next (upstream's first single sign-on).
         user.verified_at = Some(Utc::now().naive_utc());
-        user.save(conn).await?;
+        // Keykeeper: only those columns (keykeeper_stale_saves).
+        user.save_verified_by_sso(conn).await?;
     }
 
     // Keykeeper: two-step login for admins. This organization's single
@@ -585,7 +588,8 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
                 user.last_verifying_at = Some(now);
                 user.login_verify_count += 1;
 
-                if let Err(e) = user.save(conn).await {
+                // Keykeeper: only those columns (keykeeper_stale_saves).
+                if let Err(e) = user.save_verification_reminder(conn).await {
                     error!("Error updating user: {e:#?}");
                 }
 
@@ -1131,14 +1135,15 @@ async fn twofactor_auth(
             }
 
             // Remove the recovery code, not needed without twofactors
-            user.totp_recover = None;
+            // Keykeeper: only that column, so a sign-in never waits or fails
+            // for another save (keykeeper_stale_saves).
+            user.save_recovery_code(None, false, conn).await?;
             // Keykeeper: someone two-step login for admins covers now has no
             // method that counts, so their other sessions end (as Watch does),
             // and this sign-in gets a setup session.
             if !keykeeper_two_step::requirements(&user.uuid, conn).await?.is_empty() {
-                user.reset_security_stamp(conn).await?;
+                user.end_sessions_now(conn).await?;
             }
-            user.save(conn).await?;
         }
         _ => err!(
             "Invalid two factor provider",
